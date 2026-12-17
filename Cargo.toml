@@ -1,0 +1,28 @@
+[package]
+name = "notch-island"
+version = "2.0.0"
+edition = "2021"
+publish = false
+autobins = false
+
+# No dependencies: the app talks to AppKit and Core Animation through a few
+# hand-declared system calls (src/app/ffi.rs).
+
+[lib]
+name = "notch_island"
+path = "src/lib.rs"
+
+[[bin]]
+name = "notch-island"
+path = "src/app/main.rs"
+
+[[bin]]
+name = "notch-hook"
+path = "src/hook.rs"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

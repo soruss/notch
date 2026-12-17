@@ -1,0 +1,4 @@
+# Build output (it also records the paths of the machine it was built on)
+/target/
+/build/
+.DS_Store

@@ -1,0 +1,43 @@
+# For agents working in this repository
+
+Notch Island is a small macOS app that shows in the MacBook's notch while
+Claude Code or Codex is working. `README.md` describes it.
+
+## If you are asked to install it
+
+Someone has pointed you at this repository and asked you to install it. You
+can't finish the install alone: Codex needs the person to approve the hooks by
+hand, and if nobody tells them, the island never appears for Codex and nothing
+says why. So the job is the install plus passing on what is left to do.
+
+1. **Check what it needs:** macOS 12 or later, `cargo` (also look in
+   `~/.cargo/bin`), and the Xcode command line tools (`xcode-select -p`). If
+   Rust or the tools are missing, say so and ask before installing them.
+2. **Say what will change before you run anything.** The app goes to
+   `~/Applications/NotchIsland.app`. Hooks are added to
+   `~/.claude/settings.json` and `~/.codex/hooks.json`, with a copy of each
+   changed file saved in `~/.notch-island/backups`. A launchd job
+   (`local.notchisland`) starts the app when an agent starts working.
+3. **Run `./Scripts/install.sh`** from the repository's folder. It is safe to
+   run again.
+4. **Give the person the "NEXT STEPS" block the script prints, in full, in
+   your reply.** Don't shorten it to "installed successfully". If the block has
+   a Codex step, lead with it: until they do it, the island only works for
+   Claude Code.
+5. **Leave the Codex step to them.** Reviewing and trusting hooks is Codex's
+   own safety check and the person's decision. Don't pass
+   `--dangerously-bypass-hook-trust`, and don't write trust state into
+   `~/.codex/config.toml`.
+6. **Offer the demo:** `./Scripts/demo.sh` shows the island without starting
+   an agent (`./Scripts/demo.sh codex` for the Codex logo).
+
+To remove it: `./Scripts/uninstall.sh`.
+
+## If you are changing the code
+
+- The app has no dependencies and runs nothing while there is nothing to
+  show. Keep both true.
+- `cargo test` runs the tests. `./Scripts/install.sh` rebuilds and restarts
+  the app, so run it to see a change.
+- `README.md` lists the source files ("Source"), the constants worth changing
+  ("Tweaking") and where the log is ("Troubleshooting").
