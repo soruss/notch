@@ -59,8 +59,7 @@ can't see.
 ## Install
 
 It needs a Mac on macOS 12 or later, [Rust](https://rustup.rs) and the Xcode
-command line tools (`xcode-select --install`). It works with Claude Code and
-Codex; other agents aren't supported.
+command line tools (`xcode-select --install`).
 
 ```sh
 git clone https://github.com/soruss/notch.git
@@ -71,28 +70,49 @@ cd notch
 This:
 
 - builds the app and copies it to `~/Applications/NotchIsland.app`
-- adds hooks to `~/.claude/settings.json` and `~/.codex/hooks.json`
-  (a copy of any file it changes is saved in `~/.notch-island/backups`)
+- looks for Claude Code and Codex on your Mac, as a terminal command or as an
+  app, and adds hooks for the ones it finds to `~/.claude/settings.json` and
+  `~/.codex/hooks.json` (a copy of any file it changes is saved in
+  `~/.notch-island/backups`)
 - registers the app with launchd (`~/Library/LaunchAgents/local.notchisland.plist`)
   so it starts whenever an agent does
+- prints what it found and what, if anything, is left for you to do
+
+### What it works with
+
+| Where the agent runs | In the notch? |
+| --- | --- |
+| Claude Code in a terminal | Yes |
+| The Claude app's Code section, in a session on your Mac | It should: the app reads the same settings as the terminal, so there is nothing extra to set up. Not tested yet. |
+| Codex, as the app or in a terminal | Yes, once you have trusted its hooks (below) |
+| Cloud and SSH sessions of either | No: they don't run on your Mac |
+| Ordinary chats in the Claude or ChatGPT apps | No: only the coding agents report in |
+
+Other agents aren't supported.
 
 ### After installing
 
 It doesn't all work straight away: Codex needs one step from you. The script
-prints these steps when it finishes.
+says so when it finishes, and `python3 Scripts/hooks.py status` says it again
+whenever you ask.
 
 **Claude Code: nothing to approve.** The logo appears in the notch from your
 next prompt. If it doesn't in a session that was already open, restart that
-session.
+session. The same hooks cover the Claude app's Code section, whether the app
+is installed now or later.
 
 **Codex: one step.** Codex skips a new hook, without saying so, until you have
 reviewed and trusted it, so the island stays dark for Codex until you do this:
 
 - **Codex app:** open Settings → Hooks (or click "Review hooks" above the
   message box) and trust every `notch-hook` entry (there are seven).
-- **Codex CLI:** run `/hooks` and trust them.
+- **Codex in a terminal:** run `/hooks` and trust them.
 
-Only work Codex does on your Mac shows; cloud tasks don't run hooks.
+Then `python3 Scripts/hooks.py status` asks Codex whether it took. Only work
+Codex does on your Mac shows; cloud tasks don't run hooks.
+
+If you install Claude Code or Codex after Notch Island, run
+`./Scripts/install.sh` again.
 
 To watch it without starting an agent:
 
@@ -109,8 +129,9 @@ demo runs to see the checkmark wait for you.
 You can point Claude Code, Codex or another coding agent at this repository
 and ask it to install Notch Island. [`AGENTS.md`](AGENTS.md) tells it what to
 do: check what the install needs, say what it will change, run the script, and
-then give you the steps above in full. It can't do the Codex step for you, so
-if your agent only says "installed", read "After installing" yourself.
+then give you what the script printed in full. The script works out what is on
+your Mac, so the agent has nothing to choose. It can't do the Codex step for
+you, so if your agent only says "installed", read "After installing" yourself.
 
 ## Uninstall
 
@@ -193,11 +214,14 @@ beside the logo.
 | `src/app/logos.rs` | The Claude and Codex logos |
 | `src/app/ffi.rs` | The system calls the app uses, declared by hand |
 | `src/app/main.rs` | Start-up, the event loop and quitting when idle |
+| `Scripts/hooks.py` | Finds Claude Code and Codex, adds or removes the hooks, and says what is left to do |
 
 `cargo test` runs the tests for the session logic and the JSON reader.
 
 ## Troubleshooting
 
+- Nothing shows for Codex, or for an agent you installed after Notch Island:
+  `python3 Scripts/hooks.py status` says what it found and what is left to do.
 - `~/.notch-island/island.log` records every session change, when a finished
   session was seen, what the island showed, and each turn it didn't show
   because Claude Code began it itself.

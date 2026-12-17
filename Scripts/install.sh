@@ -60,41 +60,11 @@ cat > "$PLIST" <<EOF
 EOF
 launchctl bootstrap "$DOMAIN" "$PLIST"
 
-# What is left for the person to do. An agent that ran this for someone should
-# pass all of it on: without the Codex step the island never lights up for
-# Codex, and nothing says why.
 echo
 echo "Notch Island is installed."
-echo
-echo "NEXT STEPS (if an agent ran this for you, it should show you all of these):"
-echo
-if [ -d "$HOME/.claude" ]; then
-    cat <<'EOF'
-  Claude Code: nothing to approve. The logo appears in the notch from your
-  next prompt. If it doesn't in a session that was already open, restart
-  that session.
-
-EOF
-else
-    echo "  Claude Code: not found on this Mac, so nothing was set up for it."
-    echo "  If you install it later, run this script again."
-    echo
-fi
-if [ -d "$HOME/.codex" ]; then
-    cat <<'EOF'
-  Codex: ONE STEP IS LEFT, unless you did it after an earlier install. Codex
-  skips a new hook, without saying so, until you have reviewed and trusted
-  it, so the island stays dark for Codex until you do this:
-    - Codex app: open Settings > Hooks (or click "Review hooks" above the
-      message box) and trust every notch-hook entry.
-    - Codex CLI: run /hooks and trust them.
-  Only work Codex does on this Mac shows; cloud tasks don't run hooks.
-
-EOF
-else
-    echo "  Codex: not found on this Mac, so nothing was set up for it."
-    echo "  If you install it later, run this script again."
-    echo
-fi
+# What was found on this Mac and what is left for the person to do. An agent
+# that ran this for someone should pass all of it on: without the Codex step
+# the island never lights up for Codex, and nothing says why.
+python3 Scripts/hooks.py status || true
 echo "  Try it:    ./Scripts/demo.sh        (add \"codex\" for the Codex logo)"
 echo "  Remove it: ./Scripts/uninstall.sh"

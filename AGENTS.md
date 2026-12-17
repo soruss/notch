@@ -19,17 +19,27 @@ says why. So the job is the install plus passing on what is left to do.
    changed file saved in `~/.notch-island/backups`. A launchd job
    (`local.notchisland`) starts the app when an agent starts working.
 3. **Run `./Scripts/install.sh`** from the repository's folder. It is safe to
-   run again.
+   run again. There is nothing to choose and no flag to pass: the script
+   looks for Claude Code and Codex, each as a terminal command or as an app,
+   and sets up the ones it finds. One set of hooks covers both kinds of each,
+   so the Claude app's Code section needs nothing of its own.
 4. **Give the person the "NEXT STEPS" block the script prints, in full, in
-   your reply.** Don't shorten it to "installed successfully". If the block has
-   a Codex step, lead with it: until they do it, the island only works for
-   Claude Code.
+   your reply.** Don't shorten it to "installed successfully". It names what
+   was found on their Mac and what each one still needs. If it has a Codex
+   step, lead with it: until they do it, the island only works for Claude
+   Code.
 5. **Leave the Codex step to them.** Reviewing and trusting hooks is Codex's
    own safety check and the person's decision. Don't pass
    `--dangerously-bypass-hook-trust`, and don't write trust state into
-   `~/.codex/config.toml`.
+   `~/.codex/config.toml`. Once they say they have done it, run
+   `python3 Scripts/hooks.py status`: it asks Codex whether the hooks are
+   trusted and prints the block again.
 6. **Offer the demo:** `./Scripts/demo.sh` shows the island without starting
    an agent (`./Scripts/demo.sh codex` for the Codex logo).
+
+If they ask why nothing shows later on, or have installed Claude Code or Codex
+since, `python3 Scripts/hooks.py status` says what is set up and what isn't;
+`./Scripts/install.sh` sets up anything new.
 
 To remove it: `./Scripts/uninstall.sh`.
 
