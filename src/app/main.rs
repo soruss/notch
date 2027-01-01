@@ -59,8 +59,9 @@ struct App {
     hosts: HashMap<i32, i32>,
     /// The Claude app, while it is open and its project chats can be followed.
     claude: Option<ClaudeApp>,
-    /// Whether its data turned out not to be what this app knows how to read.
-    unreadable: bool,
+    /// The Claude app's process, if what it saves turned out not to be
+    /// readable. It is given another chance once it has been reopened.
+    unreadable: i32,
 }
 
 /// The app's state. Set once at launch and only ever touched on the main thread.
@@ -99,11 +100,11 @@ impl App {
 
     /// Starts following the Claude app's project chats, if it is open.
     fn find_claude_app(&mut self) {
-        if self.claude.is_some() || self.unreadable {
+        if self.claude.is_some() {
             return;
         }
         let pid = unsafe { watch::claude_app() };
-        if pid > 0 {
+        if pid > 0 && pid != self.unreadable {
             self.claude = ClaudeApp::follow(pid, now(), || app().projects_changed());
             if self.claude.is_some() {
                 log::write("following the Claude app's project chats");
@@ -118,8 +119,10 @@ impl App {
         let (host, changes) = (claude.pid, claude.read());
         let Ok(changes) = changes else {
             log::write("can't read the Claude app's data, so its project chats won't show");
-            self.unreadable = true;
-            return self.lose_claude_app();
+            self.unreadable = host;
+            // What is showing stays until it is seen or has gone stale.
+            self.claude = None;
+            return self.refresh();
         };
         for change in &changes {
             self.store.handle_project(change, host, now());
@@ -129,12 +132,6 @@ impl App {
             self.look(unsafe { watch::frontmost() });
             self.refresh();
         }
-    }
-
-    fn lose_claude_app(&mut self) {
-        self.claude = None;
-        self.store.forget_projects(now());
-        self.refresh();
     }
 
     /// The user switched to another app. Checkmarks for sessions in it have
@@ -165,7 +162,9 @@ impl App {
     fn app_quit(&mut self, pid: i32) {
         if self.claude.as_ref().is_some_and(|claude| claude.pid == pid) {
             log::write("the Claude app quit");
-            self.lose_claude_app();
+            self.claude = None;
+            self.store.forget_projects(now());
+            self.refresh();
         }
         if !self.store.is_empty() {
             self.store.host_quit(pid, now());
@@ -277,7 +276,7 @@ fn main() {
             awaiting_return: false,
             hosts: HashMap::new(),
             claude: None,
-            unreadable: false,
+            unreadable: 0,
         };
         APP.store(Box::into_raw(Box::new(state)), Ordering::Relaxed);
         log::write(if listener.on_demand { "launched on demand" } else { "launched" });

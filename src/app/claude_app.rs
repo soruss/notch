@@ -2,8 +2,14 @@
 //! that app is open. The system says when the files change; nothing polls.
 
 use crate::ffi::{when_changed, Watch};
-use notch_island::projects::{self, Change, Follower, Tracker, Unreadable};
+use crate::log;
+use notch_island::projects::{self, Change, Follower, Saves, Tracker, Unreadable};
 use std::fs::File;
+
+/// How many reads in a row can come to nothing but unreadable saves before
+/// the format is taken to have changed for good. The Claude app saves about
+/// once a minute.
+const MAX_FAILURES: u32 = 5;
 
 pub struct ClaudeApp {
     pub pid: i32,
@@ -13,6 +19,9 @@ pub struct ClaudeApp {
     /// The database's folder, where a new log turns up now and then.
     _folder: Watch,
     log: Option<Watch>,
+    /// Unreadable saves since the last readable one.
+    failures: u32,
+    warned: bool,
 }
 
 impl ClaudeApp {
@@ -22,16 +31,31 @@ impl ClaudeApp {
         let path = projects::database()?;
         let folder = when_changed(&File::open(&path).ok()?, changed)?;
         let (follower, tracker) = (Follower::new(path), Tracker::new(now));
-        Some(ClaudeApp { pid, follower, tracker, changed, _folder: folder, log: None })
+        Some(ClaudeApp { pid, follower, tracker, changed, _folder: folder, log: None, failures: 0, warned: false })
     }
 
-    /// What has changed since the last call.
+    /// What has changed since the last call. `Unreadable` once there is no
+    /// point in going on.
     pub fn read(&mut self) -> Result<Vec<Change>, Unreadable> {
-        let mut saves = self.follower.read()?;
+        let mut saves = self.follower.read();
         while self.follower.advance() {
             self.log = self.follower.log().and_then(|log| when_changed(log, self.changed));
-            saves.extend(self.follower.read()?);
+            let Saves { projects, unreadable } = self.follower.read();
+            saves.projects.extend(projects);
+            saves.unreadable |= unreadable;
         }
-        Ok(saves.iter().flat_map(|project| self.tracker.update(project)).collect())
+        if saves.unreadable && !self.warned {
+            self.warned = true;
+            log::write("couldn't read something the Claude app saved; carrying on with the next save");
+        }
+        if !saves.projects.is_empty() {
+            self.failures = 0;
+        } else if saves.unreadable {
+            self.failures += 1;
+            if self.failures >= MAX_FAILURES {
+                return Err(Unreadable);
+            }
+        }
+        Ok(saves.projects.iter().flat_map(|project| self.tracker.update(project)).collect())
     }
 }

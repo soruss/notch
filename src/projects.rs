@@ -6,8 +6,9 @@
 //! copy says which sessions are working. This reads it: only ever reads, and
 //! keeps nothing but session ids, statuses and times.
 //!
-//! None of it is a documented interface. Anything unexpected comes back as
-//! `Unreadable`, and the app then goes on without project chats.
+//! None of it is a documented interface. A save that isn't as expected is
+//! passed over and counted, so that the app can go on without project chats
+//! if that keeps happening.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -160,6 +161,14 @@ pub fn database() -> Option<PathBuf> {
     Some(std::env::home_dir()?.join("Library/Application Support/Claude/IndexedDB/https_claude.ai_0.indexeddb.leveldb"))
 }
 
+/// What was read in one go.
+#[derive(Debug, Default, PartialEq)]
+pub struct Saves {
+    pub projects: Vec<Project>,
+    /// Whether something in between couldn't be made out.
+    pub unreadable: bool,
+}
+
 /// Follows the database's log, where every change is written first. The log
 /// is replaced by a new one now and then; the older data goes to other files,
 /// which never need reading, since only the latest save matters.
@@ -197,25 +206,28 @@ impl Follower {
     }
 
     /// The latest save of each project since the last call, oldest first.
-    pub fn read(&mut self) -> Result<Vec<Project>> {
-        let Some((_, file)) = &mut self.log else { return Ok(Vec::new()) };
+    pub fn read(&mut self) -> Saves {
+        let mut saves = Saves::default();
+        let Some((_, file)) = &mut self.log else { return saves };
         let mut data = Vec::new();
         // The log can be deleted or still being written: what can't be read
         // now is either gone or announced by another change.
         if file.seek(SeekFrom::Start(self.offset)).is_err() || file.read_to_end(&mut data).is_err() {
-            return Ok(Vec::new());
+            return saves;
         }
         let mut latest: Vec<(Vec<u8>, Saved)> = Vec::new();
-        let taken = batches(&data, self.offset, |batch| {
-            for (key, saved) in saved_projects(batch)? {
-                latest.retain(|(other, _)| *other != key);
-                latest.push((key, saved));
+        let (taken, intact) = batches(&data, self.offset, |batch| match saved_projects(batch) {
+            Ok(saved) => {
+                for (key, saved) in saved {
+                    latest.retain(|(other, _)| *other != key);
+                    latest.push((key, saved));
+                }
             }
-            Ok(())
-        })?;
+            Err(Unreadable) => saves.unreadable = true,
+        });
+        saves.unreadable |= !intact;
         self.offset += taken;
 
-        let mut projects = Vec::new();
         for (_, saved) in latest {
             let value = match saved {
                 Saved::Inline(value) => value,
@@ -224,9 +236,12 @@ impl Follower {
                     Err(_) => continue, // replaced by a newer save already
                 },
             };
-            projects.extend(project(&value)?);
+            match project(&value) {
+                Ok(project) => saves.projects.extend(project),
+                Err(Unreadable) => saves.unreadable = true,
+            }
         }
-        Ok(projects)
+        saves
     }
 }
 
@@ -235,13 +250,15 @@ fn blobs(folder: &Path) -> PathBuf {
 }
 
 /// Splits LevelDB's log into the batches it was written in. `start` is where
-/// in the file `data` begins. Returns how much was taken: a batch that is
-/// still being written is left for next time.
-fn batches(data: &[u8], start: u64, mut each: impl FnMut(&[u8]) -> Result<()>) -> Result<u64> {
+/// in the file `data` begins. Returns how much was taken, since a batch that
+/// is still being written is left for next time, and whether all of it made
+/// sense. After something that doesn't, it picks up again at the next block,
+/// as LevelDB itself does.
+fn batches(data: &[u8], start: u64, mut each: impl FnMut(&[u8])) -> (u64, bool) {
     const BLOCK: usize = 32 * 1024;
     const HEADER: usize = 7;
-    let (mut at, mut taken) = (0, 0);
-    let mut parts: Vec<u8> = Vec::new();
+    let (mut at, mut taken, mut intact) = (0, 0, true);
+    let mut parts: Option<Vec<u8>> = None;
     loop {
         let left = BLOCK - (start as usize + at) % BLOCK;
         if left < HEADER {
@@ -254,32 +271,37 @@ fn batches(data: &[u8], start: u64, mut each: impl FnMut(&[u8]) -> Result<()>) -
         if kind == 0 {
             break; // not written yet
         }
-        if length > left - HEADER {
-            return Err(Unreadable);
+        if length > left - HEADER || kind > 4 {
+            (parts, intact) = (None, false);
+            at += left;
+            taken = at.min(data.len());
+            continue;
         }
         let Some(part) = data.get(at + HEADER..at + HEADER + length) else { break };
         at += HEADER + length;
+        // A whole batch, or the first, a middle or the last part of one. Parts
+        // with no first one belong to a batch that was given up on.
         match kind {
-            1 => each(part)?,
+            1 => each(part),
             2 => {
-                parts.clear();
-                parts.extend_from_slice(part);
+                parts = Some(part.to_vec());
                 continue;
             }
-            3 => {
-                parts.extend_from_slice(part);
-                continue;
+            _ => {
+                if let Some(parts) = &mut parts {
+                    parts.extend_from_slice(part);
+                    if kind == 3 {
+                        continue;
+                    }
+                }
+                if let Some(parts) = parts.take() {
+                    each(&parts);
+                }
             }
-            4 => {
-                parts.extend_from_slice(part);
-                each(&parts)?;
-                parts.clear();
-            }
-            _ => return Err(Unreadable),
         }
         taken = at;
     }
-    Ok(taken as u64)
+    (taken as u64, intact)
 }
 
 /// Where a saved value is: in the log or, once it is large, in a file of its own.
@@ -291,8 +313,7 @@ enum Saved {
 
 /// The projects saved by one batch of changes, by their database keys.
 fn saved_projects(batch: &[u8]) -> Result<Vec<(Vec<u8>, Saved)>> {
-    let mut values = Vec::new();
-    let mut files = HashMap::new();
+    let mut saved = Vec::new();
     let mut reader = Reader::new(batch);
     reader.take(8)?; // sequence number
     let count = u32::from_le_bytes(reader.take(4)?.try_into().expect("four bytes"));
@@ -305,32 +326,28 @@ fn saved_projects(batch: &[u8]) -> Result<Vec<(Vec<u8>, Saved)>> {
         let key = reader.sized()?;
         let value = if put { reader.sized()? } else { &[] };
         let Some(key) = Key::parse(key).filter(|key| put && key.is_project()) else { continue };
-        match key.index {
-            DATA => values.push((key, value)),
-            FILES => {
-                // For each: its type, number, MIME type and size.
-                let mut entry = Reader::new(value);
-                if entry.byte().is_ok() {
-                    files.insert((key.database, key.store, key.name), entry.varint()?);
+        let place = match key.index {
+            DATA => {
+                let mut reader = Reader::new(value);
+                reader.varint()?; // the value's version
+                let value = reader.rest();
+                if value.starts_with(&[0xff, 0x11, 0x01]) {
+                    continue; // in a file, which is named once it is all saved
                 }
+                Saved::Inline(value.to_vec())
             }
-            _ => {}
-        }
-    }
-
-    let mut saved = Vec::new();
-    for (key, value) in values {
-        let mut reader = Reader::new(value);
-        reader.varint()?; // the value's version
-        let value = reader.rest();
-        let place = if value.starts_with(&[0xff, 0x11, 0x01]) {
-            let number = *files.get(&(key.database, key.store, key.name)).ok_or(Unreadable)?;
-            Saved::File(format!("{:x}/{:02x}/{number:x}", key.database, (number >> 8) & 0xff).into())
-        } else {
-            Saved::Inline(value.to_vec())
+            FILES => {
+                // For each file: its type, number, MIME type and size.
+                let mut entry = Reader::new(value);
+                if entry.byte().is_err() {
+                    continue; // it has none any more
+                }
+                let number = entry.varint()?;
+                Saved::File(format!("{:x}/{:02x}/{number:x}", key.database, (number >> 8) & 0xff).into())
+            }
+            _ => continue,
         };
-        let id = [&key.database.to_le_bytes(), &key.store.to_le_bytes(), key.name].concat();
-        saved.push((id, place));
+        saved.push(([&key.database.to_le_bytes(), &key.store.to_le_bytes(), key.name].concat(), place));
     }
     Ok(saved)
 }
@@ -936,6 +953,21 @@ mod tests {
         }
     }
 
+    fn nothing() -> Saves {
+        Saves::default()
+    }
+
+    /// The worker status of the first session in the only save read.
+    fn status(saves: Saves) -> String {
+        assert!(!saves.unreadable);
+        assert_eq!(saves.projects.len(), 1);
+        saves.projects[0].sessions[0].worker_status.clone()
+    }
+
+    fn one(worker: &str) -> Vec<u8> {
+        saved(&[saved_session("session_a", worker, None, "1970-01-02T00:00:00Z")])
+    }
+
     fn put(name: &str, value: &[u8]) -> Vec<u8> {
         batch(&[(key(1, name), [vec![5], value.to_vec()].concat())])
     }
@@ -1019,14 +1051,27 @@ mod tests {
         assert_eq!(seconds("yesterday"), None);
     }
 
+    /// A save of a large project, as Chromium makes it: first the value, which
+    /// says only that it is in a file, and in a later batch the file's number.
+    fn large(folder: &Folder, number: usize, value: &[u8]) -> [Vec<u8>; 2] {
+        let files = folder.0.join(format!("db.blob/1/{:02x}", number >> 8));
+        std::fs::create_dir_all(&files).unwrap();
+        std::fs::write(files.join(format!("{number:x}")), value).unwrap();
+        let entry = [vec![0], varint(number), vec![0, 0x40]].concat();
+        [
+            batch(&[(key(1, "project:x"), vec![5, 0xff, 0x11, 0x01, 0x40, 0])]),
+            batch(&[(key(3, "project:x"), entry)]),
+        ]
+    }
+
     #[test]
     fn follows_the_log_as_it_grows_and_is_replaced() {
         let folder = Folder::new("follow");
         let mut follower = Follower::new(folder.database());
         assert!(!follower.advance());
-        assert_eq!(follower.read(), Ok(vec![]));
+        assert_eq!(follower.read(), nothing());
 
-        let status = |worker: &str| {
+        let long = |worker: &str| {
             let mut sessions = vec![saved_session("session_a", worker, None, "1970-01-02T00:00:00Z")];
             // Enough to spread the batch over several blocks.
             sessions.extend((0..600).map(|n| saved_session(&format!("session_{n}"), "idle", None, "1970-01-02T00:00:00Z")));
@@ -1034,53 +1079,114 @@ mod tests {
         };
         let mut log = Vec::new();
         append(&mut log, &put("something else", b"not a project"));
-        append(&mut log, &put("project:chan_x", &status("idle")));
-        append(&mut log, &put("project:chan_x", &snappy(&status("running"))));
+        append(&mut log, &put("project:x", &long("idle")));
+        append(&mut log, &put("project:x", &snappy(&long("running"))));
         folder.write("000004.log", &log);
         assert!(follower.advance());
         assert!(!follower.advance());
         // Only the latest save counts.
-        let projects = follower.read().unwrap();
-        assert_eq!(projects.len(), 1);
-        assert_eq!(projects[0].sessions[0].worker_status, "running");
-        assert_eq!(follower.read(), Ok(vec![]));
+        assert_eq!(status(follower.read()), "running");
+        assert_eq!(follower.read(), nothing());
 
         // A batch caught half-written is read once it is whole.
         let before = log.len();
-        append(&mut log, &put("project:chan_x", &status("idle")));
+        append(&mut log, &put("project:x", &long("idle")));
         folder.write("000004.log", &log[..before + 40_000]);
-        assert_eq!(follower.read(), Ok(vec![]));
+        assert_eq!(follower.read(), nothing());
         folder.write("000004.log", &log);
-        assert_eq!(follower.read().unwrap()[0].sessions[0].worker_status, "idle");
+        assert_eq!(status(follower.read()), "idle");
 
         let mut log = Vec::new();
-        append(&mut log, &put("project:chan_x", &status("running")));
+        append(&mut log, &put("project:x", &long("running")));
         folder.write("000012.log", &log);
         assert!(follower.advance());
-        assert_eq!(follower.read().unwrap()[0].sessions[0].worker_status, "running");
+        assert_eq!(status(follower.read()), "running");
     }
 
     #[test]
-    fn reads_a_large_project_from_its_own_file() {
-        let folder = Folder::new("blob");
-        let files = folder.0.join("db.blob/1/01");
-        std::fs::create_dir_all(&files).unwrap();
-        std::fs::write(files.join("12c"), snappy(&saved(&[saved_session("session_a", "running", None, "1970-01-02T00:00:00Z")]))).unwrap();
-
-        let wrapped = vec![5, 0xff, 0x11, 0x01, 0x40, 0];
-        let entry = [vec![0], varint(0x12c), vec![0, 0x40]].concat();
+    fn reads_a_project_as_it_outgrows_the_log_and_shrinks_back() {
+        let folder = Folder::new("large");
+        let mut follower = Follower::new(folder.database());
         let mut log = Vec::new();
-        append(&mut log, &batch(&[(key(1, "project:x"), wrapped), (key(3, "project:x"), entry)]));
+        append(&mut log, &put("project:x", &one("idle")));
+        folder.write("000004.log", &log);
+        follower.advance();
+        assert_eq!(status(follower.read()), "idle");
+
+        // Too large for the log now. Its file is named in a later batch,
+        // which may not be there yet.
+        let [value, entry] = large(&folder, 0x12c, &snappy(&one("running")));
+        append(&mut log, &value);
+        folder.write("000004.log", &log);
+        assert_eq!(follower.read(), nothing());
+        append(&mut log, &entry);
+        folder.write("000004.log", &log);
+        assert_eq!(status(follower.read()), "running");
+
+        // Both at once, in a new file.
+        for batch in large(&folder, 0x12d, &one("idle")) {
+            append(&mut log, &batch);
+        }
+        folder.write("000004.log", &log);
+        assert_eq!(status(follower.read()), "idle");
+
+        // And small enough again, with no file any more.
+        append(&mut log, &put("project:x", &one("running")));
+        append(&mut log, &batch(&[(key(3, "project:x"), vec![])]));
+        folder.write("000004.log", &log);
+        assert_eq!(status(follower.read()), "running");
+    }
+
+    #[test]
+    fn a_file_gone_before_it_was_read_is_nothing_to_worry_about() {
+        let folder = Folder::new("gone");
+        let mut follower = Follower::new(folder.database());
+        let mut log = Vec::new();
+        for batch in large(&folder, 7, &one("running")) {
+            append(&mut log, &batch);
+        }
+        std::fs::remove_file(folder.0.join("db.blob/1/00/7")).unwrap();
+        folder.write("000004.log", &log);
+        follower.advance();
+        assert_eq!(follower.read(), nothing());
+
+        // Replaced by a later save, only that one is looked for.
+        for batch in large(&folder, 8, &one("idle")) {
+            append(&mut log, &batch);
+        }
         folder.write("000004.log", &log);
         let mut follower = Follower::new(folder.database());
         follower.advance();
-        assert_eq!(follower.read().unwrap()[0].sessions[0].worker_status, "running");
+        assert_eq!(status(follower.read()), "idle");
+    }
 
-        // One already replaced is nothing to worry about.
-        std::fs::remove_file(files.join("12c")).unwrap();
+    #[test]
+    fn carries_on_after_something_unreadable() {
+        let unreadable = Saves { projects: vec![], unreadable: true };
+        let folder = Folder::new("damage");
         let mut follower = Follower::new(folder.database());
+        let mut log = Vec::new();
+        // A value in some new format, and a batch that makes no sense.
+        append(&mut log, &put("project:x", b"something new"));
+        folder.write("000004.log", &log);
         follower.advance();
-        assert_eq!(follower.read(), Ok(vec![]));
+        assert_eq!(follower.read(), unreadable);
+        append(&mut log, &[0, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 7]);
+        folder.write("000004.log", &log);
+        assert_eq!(follower.read(), unreadable);
+        append(&mut log, &put("project:x", &one("running")));
+        folder.write("000004.log", &log);
+        assert_eq!(status(follower.read()), "running");
+
+        // Damage to the log itself costs the rest of its block.
+        log.extend([0, 0, 0, 0, 0xff, 0xff, 1]);
+        log.resize(32768, 0xee);
+        append(&mut log, &put("project:x", &one("idle")));
+        folder.write("000004.log", &log);
+        let saves = follower.read();
+        assert!(saves.unreadable);
+        assert_eq!(saves.projects[0].sessions[0].worker_status, "idle");
+        assert_eq!(follower.read(), nothing());
     }
 
     fn at(worker: &str, bucket: &str, updated_at: f64) -> Project {
