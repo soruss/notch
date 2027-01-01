@@ -116,18 +116,23 @@ impl App {
     /// The Claude app saved something.
     fn projects_changed(&mut self) {
         let Some(claude) = &mut self.claude else { return };
-        let (host, changes) = (claude.pid, claude.read());
-        let Ok(changes) = changes else {
+        let (host, projects) = (claude.pid, claude.read());
+        let Ok(projects) = projects else {
             log::write("can't read the Claude app's data, so its project chats won't show");
             self.unreadable = host;
             // What is showing stays until it is seen or has gone stale.
             self.claude = None;
             return self.refresh();
         };
-        for change in &changes {
-            self.store.handle_project(change, host, now());
+        let mut changed = false;
+        for (project, changes) in &projects {
+            changed |= self.store.link(&project.id, &project.on_computers, host, now());
+            for change in changes {
+                self.store.handle_project(change, host, now());
+            }
+            changed |= !changes.is_empty();
         }
-        if !changes.is_empty() {
+        if changed {
             self.activity += 1;
             self.look(unsafe { watch::frontmost() });
             self.refresh();
@@ -216,6 +221,8 @@ impl App {
             if app.clearing_at == Some(due) {
                 app.clearing_at = None;
                 app.store.tick(now());
+                // A project that has just been found finished may be in front.
+                app.look(unsafe { watch::frontmost() });
                 app.refresh();
             }
         });
