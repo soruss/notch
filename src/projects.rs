@@ -82,6 +82,10 @@ impl Session {
 
 #[derive(Debug, Default, PartialEq)]
 pub struct Project {
+    pub id: String,
+    /// The sessions its threads started on people's own computers, by what
+    /// claude.ai calls them. One on this Mac reports through its hooks.
+    pub on_computers: Vec<String>,
     /// When somebody last wrote in the main chat.
     pub asked_at: f64,
     pub sessions: Vec<Session>,
@@ -91,8 +95,12 @@ pub struct Project {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Change {
+    /// The project it is part of.
+    pub project: String,
     pub session: String,
     pub phase: Phase,
+    /// When it came to this phase.
+    pub at: f64,
     /// Only the verdict on a turn already known to be over.
     pub amends: bool,
     /// When claude.ai last said so, in seconds since 1970.
@@ -146,7 +154,15 @@ impl Tracker {
             }
             let followed = session.in_thread || self.asked.contains(&session.id);
             if news {
-                changes.push(Change { session: session.id.clone(), phase, amends, heard_at: session.heard_at, followed });
+                changes.push(Change {
+                    project: project.id.clone(),
+                    session: session.id.clone(),
+                    phase,
+                    at: session.updated_at,
+                    amends,
+                    heard_at: session.heard_at,
+                    followed,
+                });
             }
             self.last.insert(session.id.clone(), (session.clone(), phase));
         }
@@ -228,7 +244,7 @@ impl Follower {
         saves.unreadable |= !intact;
         self.offset += taken;
 
-        for (_, saved) in latest {
+        for (key, saved) in latest {
             let value = match saved {
                 Saved::Inline(value) => value,
                 Saved::File(path) => match std::fs::read(blobs(&self.folder).join(path)) {
@@ -237,7 +253,7 @@ impl Follower {
                 },
             };
             match project(&value) {
-                Ok(project) => saves.projects.extend(project),
+                Ok(project) => saves.projects.extend(project.map(|project| Project { id: project_id(&key), ..project })),
                 Err(Unreadable) => saves.unreadable = true,
             }
         }
@@ -388,6 +404,12 @@ impl<'a> Key<'a> {
     }
 }
 
+/// The project's id, out of what identifies its save (see [`Key`]).
+fn project_id(key: &[u8]) -> String {
+    let name: String = key.iter().filter(|byte| **byte != 0).map(|byte| *byte as char).collect();
+    name.rsplit_once("project:").map_or(String::new(), |(_, id)| id.to_string())
+}
+
 // The saved value
 
 /// Reads a saved project out of the bytes Chromium stored for it. `None` for
@@ -427,7 +449,9 @@ fn project(value: &[u8]) -> Result<Option<Project>> {
                 b"sessions" => {
                     found = true;
                     reader.items(&mut |reader| {
-                        project.sessions.push(session(reader)?);
+                        let (session, on_computer) = session(reader)?;
+                        project.sessions.push(session);
+                        project.on_computers.extend(on_computer);
                         Ok(())
                     })
                 }
@@ -453,7 +477,7 @@ fn project(value: &[u8]) -> Result<Option<Project>> {
 
 /// A session's id without its prefix, which differs from place to place
 /// (`session_x`, `cse_x`).
-fn bare(id: &str) -> &str {
+pub fn bare(id: &str) -> &str {
     id.split_once('_').map_or(id, |(_, id)| id)
 }
 
@@ -508,8 +532,10 @@ fn messages(reader: &mut Reader, messages: &mut Messages) -> Result<()> {
     })
 }
 
-fn session(reader: &mut Reader) -> Result<Session> {
+/// A session, and the one it started on somebody's computer, if it did.
+fn session(reader: &mut Reader) -> Result<(Session, Option<String>)> {
     let mut session = Session::default();
+    let mut on_computer = None;
     reader.object(&mut |reader, key| {
         let field = match key {
             b"id" => &mut session.id,
@@ -525,12 +551,26 @@ fn session(reader: &mut Reader) -> Result<Session> {
                 session.heard_at = reader.time()?;
                 return Ok(());
             }
+            b"external_metadata" => {
+                return reader.object(&mut |reader, key| {
+                    if key != b"status" {
+                        return reader.skip();
+                    }
+                    reader.object(&mut |reader, key| {
+                        if key != b"device_session_id" {
+                            return reader.skip();
+                        }
+                        on_computer = reader.text()?.map(|id| bare(&id).to_string());
+                        Ok(())
+                    })
+                });
+            }
             _ => return reader.skip(),
         };
         *field = reader.text()?.unwrap_or_default();
         Ok(())
     })?;
-    if session.id.is_empty() { Err(Unreadable) } else { Ok(session) }
+    if session.id.is_empty() { Err(Unreadable) } else { Ok((session, on_computer)) }
 }
 
 /// `2027-01-01T21:36:40.83Z` in seconds since 1970.
@@ -872,6 +912,11 @@ mod tests {
             ("environment_kind", text("ccs")),
             ("updated_at", text(updated)),
             ("unread", b"T".to_vec()),
+            // A thread's work on somebody's computer; no more than a null without.
+            ("external_metadata", match id {
+                "session_b" => object(&[("x", b"T".to_vec()), ("status", object(&[("device_session_id", text("cse_mac"))]))]),
+                _ => b"0".to_vec(),
+            }),
         ])
     }
 
@@ -961,6 +1006,7 @@ mod tests {
     fn status(saves: Saves) -> String {
         assert!(!saves.unreadable);
         assert_eq!(saves.projects.len(), 1);
+        assert_eq!(saves.projects[0].id, "x");
         saves.projects[0].sessions[0].worker_status.clone()
     }
 
@@ -1004,6 +1050,7 @@ mod tests {
         for value in [plain.clone(), snappy(&plain)] {
             let project = project(&value).unwrap().unwrap();
             assert_eq!(project.sessions.len(), 2);
+            assert_eq!(project.on_computers, ["mac"]);
             assert_eq!(project.asked_at, 86402.0);
             assert_eq!(project.sessions.iter().map(|session| session.in_thread).collect::<Vec<_>>(), [false, true]);
             assert_eq!(project.sessions[0].id, "session_a");
@@ -1198,11 +1245,11 @@ mod tests {
             in_thread: true,
             ..Session::default()
         };
-        Project { asked_at: 0.0, sessions: vec![session] }
+        Project { id: "chan_x".into(), sessions: vec![session], ..Project::default() }
     }
 
-    fn change(phase: Phase, amends: bool) -> Vec<Change> {
-        vec![Change { session: "a".into(), phase, amends, heard_at: 0.0, followed: true }]
+    fn change(phase: Phase, amends: bool, at: f64) -> Vec<Change> {
+        vec![Change { project: "chan_x".into(), session: "a".into(), phase, at, amends, heard_at: 0.0, followed: true }]
     }
 
     #[test]
@@ -1210,12 +1257,12 @@ mod tests {
         let mut tracker = Tracker::new(1000.0);
         // What finished before the watching began is old news.
         assert_eq!(tracker.update(&at("idle", "blocked", 900.0)), vec![]);
-        assert_eq!(tracker.update(&at("running", "working", 1100.0)), change(Phase::Working, false));
-        assert_eq!(tracker.update(&at("running", "working", 1101.0)), change(Phase::Working, false));
+        assert_eq!(tracker.update(&at("running", "working", 1100.0)), change(Phase::Working, false, 1100.0));
+        assert_eq!(tracker.update(&at("running", "working", 1101.0)), change(Phase::Working, false, 1101.0));
         // It ends; the verdict follows.
-        assert_eq!(tracker.update(&at("idle", "", 1101.0)), change(Phase::Done, false));
+        assert_eq!(tracker.update(&at("idle", "", 1101.0)), change(Phase::Done, false, 1101.0));
         assert_eq!(tracker.update(&at("idle", "", 1101.0)), vec![]);
-        assert_eq!(tracker.update(&at("idle", "blocked", 1160.0)), change(Phase::NeedsReply, true));
+        assert_eq!(tracker.update(&at("idle", "blocked", 1160.0)), change(Phase::NeedsReply, true, 1160.0));
         assert_eq!(tracker.update(&at("idle", "blocked", 1160.0)), vec![]);
         // A turn nobody saw begin only counts if it left a message.
         let posted = |bucket: &str, updated_at: f64, posted_at: f64| {
@@ -1224,7 +1271,7 @@ mod tests {
             project
         };
         assert_eq!(tracker.update(&posted("completed", 1300.0, 1150.0)), vec![]);
-        assert_eq!(tracker.update(&posted("failed", 1400.0, 1390.0)), change(Phase::Failed, false));
+        assert_eq!(tracker.update(&posted("failed", 1400.0, 1390.0)), change(Phase::Failed, false, 1400.0));
         assert_eq!(tracker.update(&posted("failed", 1400.0, 1390.0)), vec![]);
     }
 
@@ -1249,7 +1296,7 @@ mod tests {
     #[test]
     fn a_new_session_that_has_already_finished_counts() {
         let mut tracker = Tracker::new(1000.0);
-        assert_eq!(tracker.update(&at("idle", "review_ready", 1050.0)), change(Phase::Done, false));
+        assert_eq!(tracker.update(&at("idle", "review_ready", 1050.0)), change(Phase::Done, false, 1050.0));
     }
 
     #[test]
@@ -1259,6 +1306,6 @@ mod tests {
         local.sessions[0].environment = "bridge".into();
         assert_eq!(tracker.update(&local), vec![]);
         assert_eq!(tracker.update(&at("hibernating", "", 10.0)), vec![]);
-        assert_eq!(tracker.update(&at("requires_action", "blocked", 20.0)), change(Phase::Asking, false));
+        assert_eq!(tracker.update(&at("requires_action", "blocked", 20.0)), change(Phase::Asking, false, 20.0));
     }
 }

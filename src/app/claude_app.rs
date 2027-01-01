@@ -3,7 +3,7 @@
 
 use crate::ffi::{when_changed, Watch};
 use crate::log;
-use notch_island::projects::{self, Change, Follower, Saves, Tracker, Unreadable};
+use notch_island::projects::{self, Change, Follower, Project, Saves, Tracker, Unreadable};
 use std::fs::File;
 
 /// How many reads in a row can come to nothing but unreadable saves before
@@ -34,9 +34,9 @@ impl ClaudeApp {
         Some(ClaudeApp { pid, follower, tracker, changed, _folder: folder, log: None, failures: 0, warned: false })
     }
 
-    /// What has changed since the last call. `Unreadable` once there is no
-    /// point in going on.
-    pub fn read(&mut self) -> Result<Vec<Change>, Unreadable> {
+    /// The projects saved since the last call, each with what has changed in
+    /// it. `Unreadable` once there is no point in going on.
+    pub fn read(&mut self) -> Result<Vec<(Project, Vec<Change>)>, Unreadable> {
         let mut saves = self.follower.read();
         while self.follower.advance() {
             self.log = self.follower.log().and_then(|log| when_changed(log, self.changed));
@@ -56,6 +56,7 @@ impl ClaudeApp {
                 return Err(Unreadable);
             }
         }
-        Ok(saves.projects.iter().flat_map(|project| self.tracker.update(project)).collect())
+        let changes: Vec<_> = saves.projects.iter().map(|project| self.tracker.update(project)).collect();
+        Ok(saves.projects.into_iter().zip(changes).collect())
     }
 }

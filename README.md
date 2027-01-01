@@ -28,9 +28,11 @@ one session there are no numbers at all.
 
 **Project chats show too.** A project's main chat and its threads run in the
 cloud, but while the Claude app is open the island follows what that app saves
-about them. They light up like any other session, and clear when you come back
-to the Claude app. One whose reply needs something from you keeps the amber dot
-until then. See "Project chats" below for what this can't see.
+about them. A whole project counts as one session, like a terminal session with
+its subagents: the main chat, every thread, and any session a thread runs on
+this Mac. It is working while any part of it is, and gets one mark once all of
+it has finished, which clears when you come back to the Claude app. See
+"Project chats" below for the details and for what this can't see.
 
 With Claude Code and Codex running at once, both logos sit side by side.
 
@@ -200,6 +202,22 @@ log as they are written. It never writes there, needs no macOS permission, and
 keeps only session ids, statuses and times. Of a message it looks at who posted
 it and when; what it says is skipped over and never kept or logged.
 
+A project gets one place in the notch, whatever it has going:
+
+- It turns **amber while something is running** only if a part has stopped for
+  your permission or an answer.
+- Once everything has finished, it shows **how the last part to finish did**: a
+  check, a red cross, or amber if that reply needs something from you.
+- Work passes from part to part, a second or two after the last one ended. So
+  the mark waits until 5 seconds after the end, or 45 if it was a session on
+  this Mac that finished last: its thread then picks up from it, and the Claude
+  app takes a while to save that.
+- **A session on this Mac** is matched to its project by id. The thread's saved
+  entry names the session it started, and Claude Code's status file
+  (`~/.claude/sessions`) says which session that is. Until the Claude app has
+  saved that, up to a minute after it starts, such a session has a number of its
+  own. Sessions that aren't part of a project always do, and so do two projects.
+
 It can only be as good as what the Claude app saves:
 
 - **A turn you start by sending a message** shows within a few seconds if the
@@ -223,7 +241,7 @@ This isn't a documented interface. A save that can't be read is passed over. If
 that happens five times in a row, a future Claude app has probably changed the
 format: `island.log` says so and project chats stop showing until the Claude app
 is reopened, while everything else goes on as before. A session that runs on your Mac
-reports through its hooks and is not counted a second time.
+reports through its hooks, not through what the Claude app saves.
 
 ### Turns that end without a hook
 
@@ -295,6 +313,7 @@ turns that stay hidden. In `src/app/watch.rs`, `PRESENT_WITHIN`
 is how recently you must have touched the computer to count as there, and
 `TERMINALS` lists the apps that count as "a terminal" for sessions whose own
 app can't be found. `REPORT_EXPIRES` and `UNFOLLOWED_EXPIRES` in
-`src/store.rs` are how long a project chat counts as working without news of it. How long
+`src/store.rs` are how long a project chat counts as working without news of it, and `HANDOVER`
+and `REPORT_HANDOVER` how long a project's mark waits. How long
 the app lingers before quitting is `IDLE_EXIT` in `src/app/main.rs`. Re-run
 `./Scripts/install.sh` after a change.
