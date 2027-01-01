@@ -5,13 +5,18 @@
 //! a Unix socket. `Store` (shared with the tests, in `src/store.rs`) turns the
 //! events into a state; `Island` draws it.
 //!
-//! The app only runs while there is something to show. launchd holds the
-//! socket and starts the app when the first event arrives; once every agent
-//! has finished, its checkmark has been seen and the island has been hidden
-//! for a while, the app quits.
+//! Project chats in the Claude app run in the cloud and have no hooks. For
+//! those, `ClaudeApp` follows what the Claude app saves about them.
+//!
+//! The app only runs while there is something to show or the Claude app is
+//! open. launchd holds the socket and starts the app when the first event
+//! arrives, or when the Claude app opens its database; once every agent has
+//! finished, its checkmark has been seen and the island has been hidden for a
+//! while, the app quits.
 
 #[macro_use]
 mod ffi;
+mod claude_app;
 mod geometry;
 mod island;
 mod log;
@@ -20,6 +25,7 @@ mod selftest;
 mod server;
 mod watch;
 
+use claude_app::ClaudeApp;
 use ffi::*;
 use island::Island;
 use notch_island::store::{Event, Front, IslandState, Store};
@@ -51,6 +57,10 @@ struct App {
     awaiting_return: bool,
     /// The app each agent process runs in, so it is only worked out once.
     hosts: HashMap<i32, i32>,
+    /// The Claude app, while it is open and its project chats can be followed.
+    claude: Option<ClaudeApp>,
+    /// Whether its data turned out not to be what this app knows how to read.
+    unreadable: bool,
 }
 
 /// The app's state. Set once at launch and only ever touched on the main thread.
@@ -87,6 +97,46 @@ impl App {
         self.refresh();
     }
 
+    /// Starts following the Claude app's project chats, if it is open.
+    fn find_claude_app(&mut self) {
+        if self.claude.is_some() || self.unreadable {
+            return;
+        }
+        let pid = unsafe { watch::claude_app() };
+        if pid > 0 {
+            self.claude = ClaudeApp::follow(pid, now(), || app().projects_changed());
+            if self.claude.is_some() {
+                log::write("following the Claude app's project chats");
+                self.projects_changed();
+            }
+        }
+    }
+
+    /// The Claude app saved something.
+    fn projects_changed(&mut self) {
+        let Some(claude) = &mut self.claude else { return };
+        let (host, changes) = (claude.pid, claude.read());
+        let Ok(changes) = changes else {
+            log::write("can't read the Claude app's data, so its project chats won't show");
+            self.unreadable = true;
+            return self.lose_claude_app();
+        };
+        for change in &changes {
+            self.store.handle_project(change, host, now());
+        }
+        if !changes.is_empty() {
+            self.activity += 1;
+            self.look(unsafe { watch::frontmost() });
+            self.refresh();
+        }
+    }
+
+    fn lose_claude_app(&mut self) {
+        self.claude = None;
+        self.store.forget_projects(now());
+        self.refresh();
+    }
+
     /// The user switched to another app. Checkmarks for sessions in it have
     /// now been seen.
     fn front_changed(&mut self, front: Front) {
@@ -113,6 +163,10 @@ impl App {
     }
 
     fn app_quit(&mut self, pid: i32) {
+        if self.claude.as_ref().is_some_and(|claude| claude.pid == pid) {
+            log::write("the Claude app quit");
+            self.lose_claude_app();
+        }
         if !self.store.is_empty() {
             self.store.host_quit(pid, now());
             self.refresh();
@@ -169,7 +223,7 @@ impl App {
     }
 
     fn idle(&self) -> bool {
-        !self.shown.visible() && self.store.is_empty()
+        !self.shown.visible() && self.store.is_empty() && self.claude.is_none()
     }
 
     /// Starts the countdown to quitting, if there is nothing to show.
@@ -222,17 +276,21 @@ fn main() {
             clearing_at: None,
             awaiting_return: false,
             hosts: HashMap::new(),
+            claude: None,
+            unreadable: false,
         };
         APP.store(Box::into_raw(Box::new(state)), Ordering::Relaxed);
         log::write(if listener.on_demand { "launched on demand" } else { "launched" });
 
         watch::observe(watch::Handlers {
             front_changed: |front| app().front_changed(front),
+            app_opened: || app().find_claude_app(),
             app_quit: |pid| app().app_quit(pid),
             screens_changed: || app().island.follow_notch(),
         });
         let socket = listener.socket;
         when_readable(socket.as_raw_fd(), move || server::receive(&socket, |message| app().handle(&message)));
+        app().find_claude_app();
         app().quit_if_left_idle();
 
         objc_autoreleasePoolPop(pool);

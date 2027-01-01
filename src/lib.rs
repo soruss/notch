@@ -4,4 +4,5 @@
 pub mod json;
 pub mod paths;
 pub mod process;
+pub mod projects;
 pub mod store;

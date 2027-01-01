@@ -28,7 +28,10 @@ python3 Scripts/hooks.py install
 
 # launchd owns the socket the hooks write to and starts the app when the first
 # event arrives. The app quits again once it has had nothing to show for a
-# while, so nothing runs between agent runs.
+# while. It also starts when the Claude app opens its database (a new file
+# appears in the watched folder), and then stays until the Claude app quits:
+# project chats run in the cloud, so what that app saves is the only sign of
+# them. RunAtLoad covers a Claude app that is already open.
 rm -f "$SUPPORT/island.sock"
 cat > "$PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -51,6 +54,12 @@ cat > "$PLIST" <<EOF
             <integer>384</integer>
         </dict>
     </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>WatchPaths</key>
+    <array>
+        <string>$HOME/Library/Application Support/Claude/IndexedDB/https_claude.ai_0.indexeddb.leveldb</string>
+    </array>
     <key>LimitLoadToSessionType</key>
     <string>Aqua</string>
     <key>ProcessType</key>

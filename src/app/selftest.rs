@@ -122,6 +122,7 @@ unsafe fn check_watching() {
     println!("this process is running in the app with pid {host}");
 
     watch::observe(watch::Handlers {
+        app_opened: || {},
         front_changed: |front| {
             println!("  heard: pid {} came to the front (terminal or editor: {}, user present: {})", front.pid, front.terminal, front.present)
         },

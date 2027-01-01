@@ -286,8 +286,8 @@ def status():
             print()
         if have["claude app"]:
             say("""Claude app: nothing more to do. Its Code section reads the same settings as the terminal, so
-                sessions there that run on this Mac should show too. Cloud and SSH sessions and ordinary
-                chats don't.""")
+                sessions there that run on this Mac should show too. So do project chats, while the app
+                is open. Other cloud sessions, SSH sessions and ordinary chats don't.""")
         else:
             say("""Claude app: not installed. If you install it later there is nothing more to do: its Code
                 section reads the same settings, so sessions there that run on this Mac should show too.""")

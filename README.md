@@ -26,6 +26,12 @@ while it waits on you, a red cross if it failed). When the last one finishes,
 the numbers fold away and the check moves to its usual place on the logo. With
 one session there are no numbers at all.
 
+**Project chats show too.** A project's main chat and its threads run in the
+cloud, but while the Claude app is open the island follows what that app saves
+about them. They light up like any other session, and clear when you come back
+to the Claude app. One whose reply needs something from you keeps the amber dot
+until then. See "Project chats" below for what this can't see.
+
 With Claude Code and Codex running at once, both logos sit side by side.
 
 **Only turns you asked for light it up.** Claude Code also starts turns by
@@ -38,9 +44,14 @@ can't see.
 
 ## How light it is
 
-- **Nothing runs when there is nothing to show.** macOS starts the app when an
-  agent's first event arrives (about a tenth of a second) and the app quits 30
-  seconds after the island hides.
+- **Nothing runs when there is nothing to show and the Claude app is closed.**
+  macOS starts the app when an agent's first event arrives (about a tenth of a
+  second) and the app quits 30 seconds after the island hides.
+- **While the Claude app is open** this app stays running too, because only
+  something that is listening can notice a project chat. It asks macOS to say
+  when the Claude app's files change and sleeps in between: no timer, no
+  polling, a few milliseconds of work each time the Claude app saves (about
+  once a minute), and under 20 MB of memory. It quits after the Claude app does.
 - **While an agent works** the app uses about 10 MB of memory and no measurable
   CPU: the island is a still image until something changes, plus one check a
   second for agents that were interrupted or killed.
@@ -75,7 +86,7 @@ This:
   `~/.codex/hooks.json` (a copy of any file it changes is saved in
   `~/.notch-island/backups`)
 - registers the app with launchd (`~/Library/LaunchAgents/local.notchisland.plist`)
-  so it starts whenever an agent does
+  so it starts whenever an agent or the Claude app does
 - prints what it found and what, if anything, is left for you to do
 
 ### What it works with
@@ -83,9 +94,10 @@ This:
 | Where the agent runs | In the notch? |
 | --- | --- |
 | Claude Code in a terminal | Yes |
-| The Claude app's Code section, in a session on your Mac | It should: the app reads the same settings as the terminal, so there is nothing extra to set up. Not tested yet. |
+| The Claude app's Code section, in a session on your Mac | Yes: the app reads the same settings as the terminal, so there is nothing extra to set up |
 | Codex, as the app or in a terminal | Yes, once you have trusted its hooks (below) |
-| Cloud and SSH sessions of either | No: they don't run on your Mac |
+| Project chats in the Claude app: the main chat and its threads | Yes, while the Claude app is open, with the limits under "Project chats" |
+| Other cloud sessions, and SSH sessions | No: they don't run on your Mac |
 | Ordinary chats in the Claude or ChatGPT apps | No: only the coding agents report in |
 
 Other agents aren't supported.
@@ -179,6 +191,36 @@ nothing and quits again 30 seconds after the last of them. These labels
 aren't a documented interface either: if a future Claude Code drops them,
 such turns go back to showing, and nothing else breaks.
 
+### Project chats
+
+The Claude app keeps a copy of each project it has open in its browser
+database, `~/Library/Application Support/Claude/IndexedDB`. The copy includes
+each session's status. The island reads the newest entries of that database's
+log as they are written. It never writes there, needs no macOS permission, and
+keeps only session ids, statuses and times. Of a message it looks at who posted
+it and when; what it says is skipped over and never kept or logged.
+
+It can only be as good as what the Claude app saves:
+
+- **A turn you start by sending a message** was saved within about two seconds
+  when this was measured, and its end about as fast. At other times the app
+  saves no more than once a minute, so a checkmark can be up to a minute late
+  and a short turn in a thread can be missed.
+- **A turn the main chat starts by itself**, when a thread reports back to it,
+  is not saved as working at all. If it posts a message, a checkmark appears
+  once the Claude app next refreshes the project; otherwise nothing shows.
+- **A project you haven't opened** in the Claude app isn't saved, so it can't
+  show.
+- **If the Claude app stops following a project** part-way through a turn, the
+  logo goes after 15 minutes without news.
+
+This isn't a documented interface. If a future Claude app changes it,
+`island.log` says once that the data can't be read and project chats stop
+showing; everything else goes on as before. A session that runs on your Mac
+reports through its hooks and is not counted a second time.
+
+### Turns that end without a hook
+
 Two things end a turn without firing a hook, so the app watches for them itself,
 once a second while an agent is working:
 
@@ -206,17 +248,20 @@ beside the logo.
 | Path | What it is |
 | --- | --- |
 | `src/store.rs` | Turns hook events, and where you are looking, into what the island shows |
+| `src/projects.rs` | Reads what the Claude app saved about its project chats, and turns it into turns |
 | `src/json.rs` | A small JSON reader that skips what it doesn't need |
 | `src/process.rs` | Looks up a process's parent |
 | `src/hook.rs` | The `notch-hook` helper |
 | `src/app/island.rs` | The window, its layers and the animations |
 | `src/app/watch.rs` | Which app each agent runs in, and which app is in front |
+| `src/app/claude_app.rs` | Watches the Claude app's files while it is open |
 | `src/app/logos.rs` | The Claude and Codex logos |
 | `src/app/ffi.rs` | The system calls the app uses, declared by hand |
 | `src/app/main.rs` | Start-up, the event loop and quitting when idle |
 | `Scripts/hooks.py` | Finds Claude Code and Codex, adds or removes the hooks, and says what is left to do |
 
-`cargo test` runs the tests for the session logic and the JSON reader.
+`cargo test` runs the tests for the session logic, the project reader and the
+JSON reader.
 
 ## Troubleshooting
 
@@ -243,6 +288,7 @@ more than that still run, without one); `SCHEDULED` and `CHECK_IN` name the
 turns that stay hidden. In `src/app/watch.rs`, `PRESENT_WITHIN`
 is how recently you must have touched the computer to count as there, and
 `TERMINALS` lists the apps that count as "a terminal" for sessions whose own
-app can't be found. How long
+app can't be found. `REPORT_EXPIRES` in `src/store.rs` is how long a project chat
+counts as working without news of it. How long
 the app lingers before quitting is `IDLE_EXIT` in `src/app/main.rs`. Re-run
 `./Scripts/install.sh` after a change.

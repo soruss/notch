@@ -11,6 +11,7 @@
 //! reaches the island.
 
 use crate::json::Json;
+use crate::projects::{Change, Phase};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -234,6 +235,12 @@ struct Session {
     /// Whether the session itself has gone since it finished: it was quit, or
     /// its process exited. There is no longer anything to go back to in it.
     closed: bool,
+    /// Whether its turn is over although its status says it is waiting: a
+    /// project chat whose reply asks the user something.
+    parked: bool,
+    /// For a project chat, which the Claude app reports on: when it last had
+    /// news of it from claude.ai.
+    reported: Option<f64>,
 }
 
 impl Session {
@@ -254,7 +261,14 @@ impl Session {
             seen: false,
             keep_until: 0.0,
             closed: false,
+            parked: false,
+            reported: None,
         }
+    }
+
+    /// Whether its turn is over, leaving only a mark to be seen.
+    fn over(&self) -> bool {
+        self.status.finished() || self.parked
     }
 
     /// Whether the session is in the app at the front. One whose app isn't
@@ -265,7 +279,7 @@ impl Session {
 
     /// Whether it has finished and is waiting for the user to see that.
     fn unseen(&self) -> bool {
-        self.status.finished() && !self.seen
+        self.over() && !self.seen
     }
 
     /// How long its mark shows at the least.
@@ -299,6 +313,10 @@ const PID_TRUST_AFTER: f64 = 3.0;
 /// How long Claude Code must have been idle before a turn with no "finished"
 /// event is taken to have been stopped. Covers the event arriving late.
 const IDLE_GRACE: f64 = 1.0;
+/// A working project chat the Claude app has had no news of for this long is no
+/// longer taken to be working: the app may have stopped following it part-way
+/// through a turn. A long quiet step needs some room.
+const REPORT_EXPIRES: f64 = 900.0;
 const INTERRUPT_MARKER: &str = "[Request interrupted by user";
 /// Claude Code notes who sent a prompt in its transcript about a tenth of a
 /// second after the prompt's hook has run. Until that note turns up, or this
@@ -562,6 +580,54 @@ impl Store {
         (self.log)(&format!("{key} {}", if status == Status::Done { "finished" } else { "failed" }));
     }
 
+    /// Takes what the Claude app saved about a project chat. `host` is the
+    /// Claude app.
+    pub fn handle_project(&mut self, change: &Change, host: i32, now: f64) {
+        let key = format!("{}:project:{}", Kind::Claude.name(), change.session);
+        let listed = self.sessions.get(&key);
+        // A verdict only matters while the mark it changes is still there.
+        // And old news doesn't say what is happening now.
+        if (change.amends && !listed.is_some_and(Session::over))
+            || (change.phase.running() && now - change.heard_at > REPORT_EXPIRES)
+        {
+            return;
+        }
+        let (status, text) = match change.phase {
+            Phase::Working => (Status::Working, "working"),
+            Phase::Asking => (Status::Waiting, "waiting for user"),
+            Phase::NeedsReply => (Status::Waiting, "finished, needs a reply"),
+            Phase::Done => (Status::Done, "finished"),
+            Phase::Failed => (Status::Failed, "failed"),
+        };
+        let parked = change.phase == Phase::NeedsReply;
+        if listed.is_none_or(|session| session.status != status || session.parked != parked) {
+            (self.log)(&format!("{key} {text}"));
+        }
+        let number = self.free_number();
+        let session = self.sessions.entry(key).or_insert_with(|| Session::new(Kind::Claude, number));
+        session.status = status;
+        session.parked = parked;
+        session.host = host;
+        session.reported = Some(change.heard_at);
+        session.last_event = now;
+        if !change.amends {
+            session.finished_at = now;
+            session.seen = false;
+            session.keep_until = 0.0;
+        }
+        self.settle(now);
+    }
+
+    /// Drops every project chat: the Claude app no longer reports on them.
+    pub fn forget_projects(&mut self, now: f64) {
+        let keys: Vec<String> =
+            self.sessions.iter().filter(|(_, session)| session.reported.is_some()).map(|(key, _)| key.clone()).collect();
+        for key in keys {
+            self.end(&key, now, now, "no longer reported on");
+        }
+        self.settle(now);
+    }
+
     /// Drops a session without a checkmark.
     fn end(&mut self, key: &str, timestamp: f64, now: f64, reason: &str) {
         self.sessions.remove(key);
@@ -622,7 +688,7 @@ impl Store {
         }
         let mut gone: Vec<(String, f64)> = Vec::new();
         for (key, session) in self.sessions.iter_mut().filter(|(_, session)| session.host == host) {
-            if session.status.finished() {
+            if session.over() || session.reported.is_some() {
                 gone.push((key.clone(), session.last_event));
             } else {
                 // Still going (under nohup, say): any terminal will do now.
@@ -641,7 +707,7 @@ impl Store {
     /// numbers unless it has also closed. Ones not yet seen always stay.
     fn settle(&mut self, now: f64) {
         let all_finished =
-            !self.sessions.is_empty() && self.sessions.values().all(|session| session.status.finished());
+            !self.sessions.is_empty() && self.sessions.values().all(Session::over);
         if all_finished {
             self.all_finished_since.get_or_insert(now);
         } else {
@@ -664,7 +730,7 @@ impl Store {
 
     /// When a session's checkmark is due to clear, if it is at all.
     fn clears_at(&self, session: &Session) -> Option<f64> {
-        if !session.status.finished() || !session.seen {
+        if !session.over() || !session.seen {
             return None;
         }
         let due = match self.all_finished_since {
@@ -732,13 +798,13 @@ impl Store {
             .filter_map(|(index, status)| Some(format!("{} {}", index + 1, (*status)?.name())))
             .collect();
         let numbers = if numbers.is_empty() { String::new() } else { format!(", numbers [{}]", numbers.join(", ")) };
-        let running = self.sessions.values().filter(|session| !session.status.finished()).count();
+        let running = self.sessions.values().filter(|session| !session.over()).count();
         format!("island: {}{numbers}, {running} active", logos.join(" + "))
     }
 
     /// Whether any session is mid-turn.
     pub fn has_running(&self) -> bool {
-        self.sessions.values().any(|session| !session.status.finished())
+        self.sessions.values().any(|session| !session.over())
     }
 
     /// Whether nothing is listed at all, running or finished, and no prompt
@@ -756,8 +822,14 @@ impl Store {
         // Each with why it ended and when, for telling late events apart.
         let mut ended: Vec<(String, &str, f64)> = Vec::new();
         for (key, session) in &mut self.sessions {
-            if session.status.finished() {
+            if session.over() {
                 session.closed |= session.pid_confirmed && !alive(session.pid);
+                continue;
+            }
+            if let Some(reported) = session.reported {
+                if now - reported > REPORT_EXPIRES {
+                    ended.push((key.clone(), "no longer reported on", now));
+                }
                 continue;
             }
             if session.pid > 0 {
@@ -1862,5 +1934,85 @@ mod tests {
         assert!(Event::parse(br#"{"source":"other","event":"Stop"}"#).is_none());
         assert!(Event::parse(br#"{"source":"claude"}"#).is_none());
         assert!(Event::parse(b"").is_none());
+    }
+
+    /// The Claude app, which project chats are in.
+    const CLAUDE_APP: Front = Front { pid: 600, terminal: true, present: true };
+
+    fn project(store: &mut Store, phase: Phase, amends: bool, now: f64) {
+        store.handle_project(&Change { session: "p".into(), phase, amends, heard_at: now }, CLAUDE_APP.pid, now);
+    }
+
+    #[test]
+    fn a_project_chat_runs_to_its_checkmark_and_clears_in_the_claude_app() {
+        let mut store = store();
+        project(&mut store, Phase::Working, false, T);
+        assert_eq!(store.describe(), "island: claude working, 1 active");
+        project(&mut store, Phase::Done, false, T + 5.0);
+        store.look(TERMINAL, T + 5.0);
+        store.tick(T + 500.0);
+        assert_eq!(store.describe(), "island: claude done, 0 active");
+        store.look(CLAUDE_APP, T + 600.0);
+        assert_eq!(store.describe(), "island: hidden");
+        // The verdict on a turn whose mark has gone doesn't bring it back.
+        project(&mut store, Phase::NeedsReply, true, T + 610.0);
+        assert!(store.is_empty());
+    }
+
+    #[test]
+    fn a_project_chat_that_needs_a_reply_stays_amber_until_seen() {
+        let mut store = store();
+        project(&mut store, Phase::Working, false, T);
+        project(&mut store, Phase::Done, false, T + 5.0);
+        project(&mut store, Phase::NeedsReply, true, T + 50.0);
+        assert_eq!(store.describe(), "island: claude waiting, 0 active");
+        // Nothing is running, so nothing needs checking on.
+        assert!(!store.has_running());
+        store.check_sessions(T + 9000.0, |_| false);
+        assert_eq!(logos(&store), [Some(Waiting), None]);
+        store.look(CLAUDE_APP, T + 9000.0);
+        assert!(store.is_empty());
+    }
+
+    #[test]
+    fn a_project_chat_shows_beside_a_local_session() {
+        let mut store = store();
+        store.handle(&claude("UserPromptSubmit", "a"), T);
+        project(&mut store, Phase::Working, false, T);
+        assert_eq!(numbers(&store), [Some(Working), Some(Working)]);
+        project(&mut store, Phase::NeedsReply, false, T + 1.0);
+        assert_eq!(numbers(&store), [Some(Working), Some(Waiting)]);
+        // The next turn takes the amber off again.
+        project(&mut store, Phase::Working, false, T + 2.0);
+        assert_eq!(numbers(&store), [Some(Working), Some(Working)]);
+    }
+
+    #[test]
+    fn a_project_chat_does_not_stay_working_on_old_news() {
+        let mut store = store();
+        let stale = Change { session: "p".into(), phase: Phase::Working, amends: false, heard_at: T };
+        store.handle_project(&stale, CLAUDE_APP.pid, T + 3600.0);
+        assert!(store.is_empty());
+
+        project(&mut store, Phase::Working, false, T);
+        assert!(!store.check_sessions(T + REPORT_EXPIRES - 1.0, |_| false));
+        project(&mut store, Phase::Working, false, T + 300.0);
+        assert!(!store.check_sessions(T + REPORT_EXPIRES + 1.0, |_| false));
+        // Saving the same old news again doesn't keep it going.
+        store.handle_project(&Change { heard_at: T + 300.0, ..stale }, CLAUDE_APP.pid, T + 800.0);
+        assert!(store.check_sessions(T + 301.0 + REPORT_EXPIRES, |_| false));
+        assert!(store.is_empty());
+    }
+
+    #[test]
+    fn project_chats_go_when_the_claude_app_does() {
+        let mut store = store();
+        store.handle(&claude("UserPromptSubmit", "a"), T);
+        project(&mut store, Phase::Working, false, T);
+        store.host_quit(CLAUDE_APP.pid, T + 1.0);
+        assert_eq!(store.describe(), "island: claude working, 1 active");
+        project(&mut store, Phase::Done, false, T + 2.0);
+        store.forget_projects(T + 3.0);
+        assert_eq!(store.describe(), "island: claude working, 1 active");
     }
 }
