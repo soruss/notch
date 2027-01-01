@@ -213,7 +213,8 @@ A project gets one place in the notch, whatever it has going:
   this Mac that finished last: its thread then picks up from it, and the Claude
   app takes a while to save that.
 - **A session on this Mac** is matched to its project by id. The thread's saved
-  entry names the session it started, and Claude Code's status file
+  entry names the session it started, as does the notice of it in the
+  thread, and Claude Code's status file
   (`~/.claude/sessions`) says which session that is. Until the Claude app has
   saved that, up to a minute after it starts, such a session has a number of its
   own. Sessions that aren't part of a project always do, and so do two projects.

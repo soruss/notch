@@ -84,7 +84,10 @@ impl Session {
 pub struct Project {
     pub id: String,
     /// The sessions its threads started on people's own computers, by what
-    /// claude.ai calls them. One on this Mac reports through its hooks.
+    /// claude.ai calls them. One on this Mac reports through its hooks. A
+    /// thread names the one it is using, but only for a while; after that,
+    /// what gives it away is a message in its name without being in the list below.
+    /// So can a cloud session that has since gone, which does no harm.
     pub on_computers: Vec<String>,
     /// When somebody last wrote in the main chat.
     pub asked_at: f64,
@@ -468,6 +471,9 @@ fn project(value: &[u8]) -> Result<Option<Project>> {
         session.heard_at = session.heard_at.max(session.updated_at).max(session.posted_at).max(read_at);
     }
     project.asked_at = chat.asked_at;
+    let listed: HashSet<&str> = project.sessions.iter().map(|session| bare(&session.id)).collect();
+    let others = chat.authors.union(&threads.authors).filter(|id| !listed.contains(id.as_str()));
+    project.on_computers.extend(others.cloned());
     match (found, tree) {
         (true, _) => Ok(Some(project)),
         (false, false) if value.len() < SUMMARY => Ok(None),
@@ -485,6 +491,9 @@ pub fn bare(id: &str) -> &str {
 struct Messages {
     /// When each session last posted.
     posts: HashMap<String, f64>,
+    /// The sessions behind any message at all, notices included: claude.ai
+    /// puts one in a thread in the name of the session it started.
+    authors: HashSet<String>,
     /// When a person last did.
     asked_at: f64,
     /// The sessions at work in the threads under these messages.
@@ -521,6 +530,7 @@ fn messages(reader: &mut Reader, messages: &mut Messages) -> Result<()> {
                 }
                 Ok(())
             })?;
+            messages.authors.extend(author.iter().map(|id| bare(id).to_string()));
             let latest = match author {
                 _ if notice => return Ok(()),
                 Some(author) => messages.posts.entry(bare(&author).to_string()).or_insert(0.0),
@@ -938,7 +948,7 @@ mod tests {
             ("bound_sessions", sparse_array(&[object(&[("id", text("cse_b")), ("status_bucket", text("working"))])])),
         ]);
         let chat = object(&[("rows", array(&[question, message("cse_a", "1970-01-02T00:00:03Z", false)]))]);
-        let thread = object(&[("rows", array(&[message("cse_a", "1970-01-02T00:00:09Z", true)]))]);
+        let thread = object(&[("rows", array(&[message("cse_a", "1970-01-02T00:00:09Z", true), message("cse_pc", "1970-01-02T00:00:09Z", true)]))]);
         let time = |ms: f64| [b"N".to_vec(), ms.to_le_bytes().to_vec()].concat();
         let value = object(&[
             ("messages", b"U\x07".to_vec()),
@@ -1050,7 +1060,7 @@ mod tests {
         for value in [plain.clone(), snappy(&plain)] {
             let project = project(&value).unwrap().unwrap();
             assert_eq!(project.sessions.len(), 2);
-            assert_eq!(project.on_computers, ["mac"]);
+            assert_eq!(project.on_computers, ["mac", "pc"]);
             assert_eq!(project.asked_at, 86402.0);
             assert_eq!(project.sessions.iter().map(|session| session.in_thread).collect::<Vec<_>>(), [false, true]);
             assert_eq!(project.sessions[0].id, "session_a");
