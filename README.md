@@ -202,13 +202,16 @@ it and when; what it says is skipped over and never kept or logged.
 
 It can only be as good as what the Claude app saves:
 
-- **A turn you start by sending a message** was saved within about two seconds
-  when this was measured, and its end about as fast. At other times the app
-  saves no more than once a minute, so a checkmark can be up to a minute late
-  and a short turn in a thread can be missed.
+- **A turn you start by sending a message** is saved as working within about
+  two seconds, and as finished once the reply is posted. The app often saves no
+  more than once a minute, so the checkmark can be up to a minute late.
 - **A turn the main chat starts by itself**, when a thread reports back to it,
-  is not saved as working at all. If it posts a message, a checkmark appears
-  once the Claude app next refreshes the project; otherwise nothing shows.
+  is only noticed if the Claude app comes to the front while it is going on.
+  Its end may not be noticed at all, so the logo goes after a minute and a half
+  without news.
+- **Threads** are followed whether or not the Claude app is in front, but not
+  faster than it saves: both the logo and the checkmark can be up to a minute
+  late, and a turn shorter than that can be missed until it posts a message.
 - **A project you haven't opened** in the Claude app isn't saved, so it can't
   show.
 - **If the Claude app stops following a project** part-way through a turn, the
@@ -288,7 +291,7 @@ more than that still run, without one); `SCHEDULED` and `CHECK_IN` name the
 turns that stay hidden. In `src/app/watch.rs`, `PRESENT_WITHIN`
 is how recently you must have touched the computer to count as there, and
 `TERMINALS` lists the apps that count as "a terminal" for sessions whose own
-app can't be found. `REPORT_EXPIRES` in `src/store.rs` is how long a project chat
-counts as working without news of it. How long
+app can't be found. `REPORT_EXPIRES` and `UNFOLLOWED_EXPIRES` in
+`src/store.rs` are how long a project chat counts as working without news of it. How long
 the app lingers before quitting is `IDLE_EXIT` in `src/app/main.rs`. Re-run
 `./Scripts/install.sh` after a change.

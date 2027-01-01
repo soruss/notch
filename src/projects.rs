@@ -9,7 +9,7 @@
 //! None of it is a documented interface. Anything unexpected comes back as
 //! `Unreadable`, and the app then goes on without project chats.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -52,6 +52,8 @@ pub struct Session {
     /// The latest time at which the app had this from claude.ai. It goes on
     /// saving what it last heard, so a save alone doesn't make it current.
     heard_at: f64,
+    /// Whether it works in a thread. The one that doesn't is the main chat.
+    in_thread: bool,
 }
 
 impl Session {
@@ -79,6 +81,8 @@ impl Session {
 
 #[derive(Debug, Default, PartialEq)]
 pub struct Project {
+    /// When somebody last wrote in the main chat.
+    pub asked_at: f64,
     pub sessions: Vec<Session>,
 }
 
@@ -92,18 +96,27 @@ pub struct Change {
     pub amends: bool,
     /// When claude.ai last said so, in seconds since 1970.
     pub heard_at: f64,
+    /// Whether the app will hear of the turn's end when it comes. It follows
+    /// threads all the time, but the main chat only through its messages: a
+    /// turn that began without one can end without one.
+    pub followed: bool,
 }
+
+/// How much later than a message the turn it began can seem to start.
+const PROMPTNESS: f64 = 5.0;
 
 /// Compares each save with the one before.
 pub struct Tracker {
     /// When the watching began. What finished earlier is old news.
     since: f64,
     last: HashMap<String, (Session, Phase)>,
+    /// The main chats on a turn that somebody's message began.
+    asked: HashSet<String>,
 }
 
 impl Tracker {
     pub fn new(since: f64) -> Tracker {
-        Tracker { since, last: HashMap::new() }
+        Tracker { since, last: HashMap::new(), asked: HashSet::new() }
     }
 
     pub fn update(&mut self, project: &Project) -> Vec<Change> {
@@ -125,8 +138,14 @@ impl Tracker {
                     // not, it was the chat's own housekeeping.
                     Some((before, _)) => session.posted_at > before.posted_at.max(before.updated_at),
                 };
+            if !phase.running() {
+                self.asked.remove(&session.id);
+            } else if session.updated_at - project.asked_at <= PROMPTNESS {
+                self.asked.insert(session.id.clone());
+            }
+            let followed = session.in_thread || self.asked.contains(&session.id);
             if news {
-                changes.push(Change { session: session.id.clone(), phase, amends, heard_at: session.heard_at });
+                changes.push(Change { session: session.id.clone(), phase, amends, heard_at: session.heard_at, followed });
             }
             self.last.insert(session.id.clone(), (session.clone(), phase));
         }
@@ -372,7 +391,8 @@ fn project(value: &[u8]) -> Result<Option<Project>> {
     let mut reader = Reader::new(&value[start.ok_or(Unreadable)?+2..]);
 
     let mut project = Project::default();
-    let mut posts = HashMap::new();
+    let mut chat = Messages::default();
+    let mut threads = Messages::default();
     let (mut tree, mut found, mut read_at) = (false, false, 0.0);
     reader.object(&mut |reader, key| {
         if key != b"tree" {
@@ -380,8 +400,8 @@ fn project(value: &[u8]) -> Result<Option<Project>> {
         }
         tree = true;
         reader.object(&mut |reader, key| match key {
-            b"chat" => messages(reader, &mut posts),
-            b"threads" => reader.items(&mut |reader| messages(reader, &mut posts)),
+            b"chat" => messages(reader, &mut chat),
+            b"threads" => reader.items(&mut |reader| messages(reader, &mut threads)),
             b"sessions" => reader.object(&mut |reader, key| match key {
                 b"readAt" => {
                     read_at = reader.time()?;
@@ -400,9 +420,13 @@ fn project(value: &[u8]) -> Result<Option<Project>> {
         })
     })?;
     for session in &mut project.sessions {
-        session.posted_at = posts.get(bare(&session.id)).copied().unwrap_or(0.0);
+        let id = bare(&session.id);
+        let posted = |messages: &Messages| messages.posts.get(id).copied().unwrap_or(0.0);
+        session.posted_at = posted(&chat).max(posted(&threads));
+        session.in_thread = chat.bound.contains(id) || threads.bound.contains(id);
         session.heard_at = session.heard_at.max(session.updated_at).max(session.posted_at).max(read_at);
     }
+    project.asked_at = chat.asked_at;
     match (found, tree) {
         (true, _) => Ok(Some(project)),
         (false, false) if value.len() < SUMMARY => Ok(None),
@@ -416,9 +440,19 @@ fn bare(id: &str) -> &str {
     id.split_once('_').map_or(id, |(_, id)| id)
 }
 
-/// Notes when each session last posted among the messages of a chat. Only who
-/// and when are read, never what was said.
-fn messages(reader: &mut Reader, posts: &mut HashMap<String, f64>) -> Result<()> {
+#[derive(Default)]
+struct Messages {
+    /// When each session last posted.
+    posts: HashMap<String, f64>,
+    /// When a person last did.
+    asked_at: f64,
+    /// The sessions at work in the threads under these messages.
+    bound: HashSet<String>,
+}
+
+/// Looks through the messages of a chat. Only who and when are read, never
+/// what was said.
+fn messages(reader: &mut Reader, messages: &mut Messages) -> Result<()> {
     reader.object(&mut |reader, key| {
         if key != b"rows" {
             return reader.skip();
@@ -433,14 +467,25 @@ fn messages(reader: &mut Reader, posts: &mut HashMap<String, f64>) -> Result<()>
                         notice = reader.peek()? == b'T';
                         reader.skip()?;
                     }
+                    b"bound_sessions" => reader.items(&mut |reader| {
+                        reader.object(&mut |reader, key| {
+                            if key != b"id" {
+                                return reader.skip();
+                            }
+                            messages.bound.extend(reader.text()?.map(|id| bare(&id).to_string()));
+                            Ok(())
+                        })
+                    })?,
                     _ => reader.skip()?,
                 }
                 Ok(())
             })?;
-            if let Some(author) = author.filter(|_| !notice) {
-                let latest = posts.entry(bare(&author).to_string()).or_insert(0.0);
-                *latest = posted_at.max(*latest);
-            }
+            let latest = match author {
+                _ if notice => return Ok(()),
+                Some(author) => messages.posts.entry(bare(&author).to_string()).or_insert(0.0),
+                None => &mut messages.asked_at,
+            };
+            *latest = posted_at.max(*latest);
             Ok(())
         })
     })
@@ -583,7 +628,11 @@ impl<'a> Reader<'a> {
 
     /// Reads the elements of an array. Anything else is passed over.
     fn items(&mut self, each: &mut dyn FnMut(&mut Reader<'a>) -> Result<()>) -> Result<()> {
-        if self.peek()? == b'A' { self.array(each) } else { self.skip() }
+        match self.peek()? {
+            b'A' => self.array(each),
+            b'a' => self.sparse_array(each),
+            _ => self.skip(),
+        }
     }
 
     fn array(&mut self, each: &mut dyn FnMut(&mut Reader<'a>) -> Result<()>) -> Result<()> {
@@ -600,6 +649,26 @@ impl<'a> Reader<'a> {
         }
         self.depth -= 1;
         self.members(b'$', &mut |reader, _| reader.skip())?;
+        self.varint()?;
+        self.varint()?;
+        Ok(())
+    }
+
+    /// The form for an array that was made before it was filled: each element
+    /// has its position in front.
+    fn sparse_array(&mut self, each: &mut dyn FnMut(&mut Reader<'a>) -> Result<()>) -> Result<()> {
+        self.byte()?;
+        self.varint()?;
+        self.depth += 1;
+        if self.depth > MAX_DEPTH {
+            return Err(Unreadable);
+        }
+        while self.peek()? != b'@' {
+            self.skip()?;
+            each(self)?;
+        }
+        self.depth -= 1;
+        self.byte()?;
         self.varint()?;
         self.varint()?;
         Ok(())
@@ -679,10 +748,8 @@ impl<'a> Reader<'a> {
                 self.array(&mut |reader| reader.skip())?;
             }
             b'a' => {
-                self.varint()?;
-                self.members(b'@', &mut |reader, _| reader.skip())?;
-                self.varint()?;
-                self.varint()?;
+                self.at -= 1;
+                self.sparse_array(&mut |reader| reader.skip())?;
             }
             start @ (b';' | b'\'') => {
                 let end = if start == b';' { b':' } else { b',' };
@@ -773,6 +840,12 @@ mod tests {
         [b"A".to_vec(), varint(items.len()), items.concat(), b"$\0".to_vec(), varint(items.len())].concat()
     }
 
+    fn sparse_array(items: &[Vec<u8>]) -> Vec<u8> {
+        let items_in_place: Vec<u8> =
+            items.iter().enumerate().flat_map(|(at, item)| [vec![b'I', at as u8 * 2], item.clone()].concat()).collect();
+        [b"a".to_vec(), varint(items.len()), items_in_place, b"@".to_vec(), varint(items.len()), varint(items.len())].concat()
+    }
+
     fn saved_session(id: &str, worker: &str, bucket: Option<&str>, updated: &str) -> Vec<u8> {
         object(&[
             ("id", text(id)),
@@ -797,7 +870,12 @@ mod tests {
     }
 
     fn saved(sessions: &[Vec<u8>]) -> Vec<u8> {
-        let chat = object(&[("rows", array(&[message("cse_a", "1970-01-02T00:00:03Z", false)]))]);
+        let question = object(&[
+            ("author_session_id", b"_".to_vec()),
+            ("created_at", text("1970-01-02T00:00:02Z")),
+            ("bound_sessions", sparse_array(&[object(&[("id", text("cse_b")), ("status_bucket", text("working"))])])),
+        ]);
+        let chat = object(&[("rows", array(&[question, message("cse_a", "1970-01-02T00:00:03Z", false)]))]);
         let thread = object(&[("rows", array(&[message("cse_a", "1970-01-02T00:00:09Z", true)]))]);
         let time = |ms: f64| [b"N".to_vec(), ms.to_le_bytes().to_vec()].concat();
         let value = object(&[
@@ -887,10 +965,15 @@ mod tests {
 
     #[test]
     fn reads_a_saved_project() {
-        let plain = saved(&[saved_session("session_a", "running", Some("working"), "1970-01-02T00:00:01.5Z")]);
+        let plain = saved(&[
+            saved_session("session_a", "running", Some("working"), "1970-01-02T00:00:01.5Z"),
+            saved_session("session_b", "idle", None, "1970-01-02T00:00:01.5Z"),
+        ]);
         for value in [plain.clone(), snappy(&plain)] {
             let project = project(&value).unwrap().unwrap();
-            assert_eq!(project.sessions.len(), 1);
+            assert_eq!(project.sessions.len(), 2);
+            assert_eq!(project.asked_at, 86402.0);
+            assert_eq!(project.sessions.iter().map(|session| session.in_thread).collect::<Vec<_>>(), [false, true]);
             assert_eq!(project.sessions[0].id, "session_a");
             assert_eq!(project.sessions[0].phase(), Some(Phase::Working));
             assert_eq!(project.sessions[0].updated_at, 86401.5);
@@ -1006,13 +1089,14 @@ mod tests {
             worker_status: worker.into(),
             bucket: bucket.into(),
             updated_at,
+            in_thread: true,
             ..Session::default()
         };
-        Project { sessions: vec![session] }
+        Project { asked_at: 0.0, sessions: vec![session] }
     }
 
     fn change(phase: Phase, amends: bool) -> Vec<Change> {
-        vec![Change { session: "a".into(), phase, amends, heard_at: 0.0 }]
+        vec![Change { session: "a".into(), phase, amends, heard_at: 0.0, followed: true }]
     }
 
     #[test]
@@ -1036,6 +1120,24 @@ mod tests {
         assert_eq!(tracker.update(&posted("completed", 1300.0, 1150.0)), vec![]);
         assert_eq!(tracker.update(&posted("failed", 1400.0, 1390.0)), change(Phase::Failed, false));
         assert_eq!(tracker.update(&posted("failed", 1400.0, 1390.0)), vec![]);
+    }
+
+    #[test]
+    fn a_main_chat_is_only_followed_through_a_turn_somebody_asked_for() {
+        let mut tracker = Tracker::new(1000.0);
+        let mut followed = |worker: &str, updated_at: f64, asked_at: f64| {
+            let mut project = at(worker, "", updated_at);
+            project.sessions[0].in_thread = false;
+            project.asked_at = asked_at;
+            tracker.update(&project)[0].followed
+        };
+        assert!(followed("running", 1100.5, 1100.0));
+        // Later news of the same turn doesn't change who began it.
+        assert!(followed("running", 1200.0, 1100.0));
+        followed("idle", 1201.0, 1100.0);
+        assert!(!followed("running", 1300.0, 1100.0));
+        // A message that comes in meanwhile does.
+        assert!(followed("running", 1310.5, 1310.0));
     }
 
     #[test]

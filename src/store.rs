@@ -238,9 +238,9 @@ struct Session {
     /// Whether its turn is over although its status says it is waiting: a
     /// project chat whose reply asks the user something.
     parked: bool,
-    /// For a project chat, which the Claude app reports on: when it last had
-    /// news of it from claude.ai.
-    reported: Option<f64>,
+    /// For a project chat, which the Claude app reports on: how long what it
+    /// said can be relied on.
+    good_until: Option<f64>,
 }
 
 impl Session {
@@ -262,7 +262,7 @@ impl Session {
             keep_until: 0.0,
             closed: false,
             parked: false,
-            reported: None,
+            good_until: None,
         }
     }
 
@@ -317,6 +317,9 @@ const IDLE_GRACE: f64 = 1.0;
 /// longer taken to be working: the app may have stopped following it part-way
 /// through a turn. A long quiet step needs some room.
 const REPORT_EXPIRES: f64 = 900.0;
+/// The same for a turn whose end the Claude app isn't going to hear of. Most
+/// such turns are short: the main chat dealing with a thread's report.
+const UNFOLLOWED_EXPIRES: f64 = 90.0;
 const INTERRUPT_MARKER: &str = "[Request interrupted by user";
 /// Claude Code notes who sent a prompt in its transcript about a tenth of a
 /// second after the prompt's hook has run. Until that note turns up, or this
@@ -584,11 +587,12 @@ impl Store {
     /// Claude app.
     pub fn handle_project(&mut self, change: &Change, host: i32, now: f64) {
         let key = format!("{}:project:{}", Kind::Claude.name(), change.session);
+        let good_until = change.heard_at + if change.followed { REPORT_EXPIRES } else { UNFOLLOWED_EXPIRES };
         let listed = self.sessions.get(&key);
         // A verdict only matters while the mark it changes is still there.
         // And old news doesn't say what is happening now.
         if (change.amends && !listed.is_some_and(Session::over))
-            || (change.phase.running() && now - change.heard_at > REPORT_EXPIRES)
+            || (change.phase.running() && now > good_until)
         {
             return;
         }
@@ -608,7 +612,7 @@ impl Store {
         session.status = status;
         session.parked = parked;
         session.host = host;
-        session.reported = Some(change.heard_at);
+        session.good_until = Some(good_until);
         session.last_event = now;
         if !change.amends {
             session.finished_at = now;
@@ -621,7 +625,7 @@ impl Store {
     /// Drops every project chat: the Claude app no longer reports on them.
     pub fn forget_projects(&mut self, now: f64) {
         let keys: Vec<String> =
-            self.sessions.iter().filter(|(_, session)| session.reported.is_some()).map(|(key, _)| key.clone()).collect();
+            self.sessions.iter().filter(|(_, session)| session.good_until.is_some()).map(|(key, _)| key.clone()).collect();
         for key in keys {
             self.end(&key, now, now, "no longer reported on");
         }
@@ -688,7 +692,7 @@ impl Store {
         }
         let mut gone: Vec<(String, f64)> = Vec::new();
         for (key, session) in self.sessions.iter_mut().filter(|(_, session)| session.host == host) {
-            if session.over() || session.reported.is_some() {
+            if session.over() || session.good_until.is_some() {
                 gone.push((key.clone(), session.last_event));
             } else {
                 // Still going (under nohup, say): any terminal will do now.
@@ -826,8 +830,8 @@ impl Store {
                 session.closed |= session.pid_confirmed && !alive(session.pid);
                 continue;
             }
-            if let Some(reported) = session.reported {
-                if now - reported > REPORT_EXPIRES {
+            if let Some(good_until) = session.good_until {
+                if now > good_until {
                     ended.push((key.clone(), "no longer reported on", now));
                 }
                 continue;
@@ -1940,7 +1944,7 @@ mod tests {
     const CLAUDE_APP: Front = Front { pid: 600, terminal: true, present: true };
 
     fn project(store: &mut Store, phase: Phase, amends: bool, now: f64) {
-        store.handle_project(&Change { session: "p".into(), phase, amends, heard_at: now }, CLAUDE_APP.pid, now);
+        store.handle_project(&Change { session: "p".into(), phase, amends, heard_at: now, followed: true }, CLAUDE_APP.pid, now);
     }
 
     #[test]
@@ -1990,7 +1994,7 @@ mod tests {
     #[test]
     fn a_project_chat_does_not_stay_working_on_old_news() {
         let mut store = store();
-        let stale = Change { session: "p".into(), phase: Phase::Working, amends: false, heard_at: T };
+        let stale = Change { session: "p".into(), phase: Phase::Working, amends: false, heard_at: T, followed: true };
         store.handle_project(&stale, CLAUDE_APP.pid, T + 3600.0);
         assert!(store.is_empty());
 
@@ -1999,9 +2003,14 @@ mod tests {
         project(&mut store, Phase::Working, false, T + 300.0);
         assert!(!store.check_sessions(T + REPORT_EXPIRES + 1.0, |_| false));
         // Saving the same old news again doesn't keep it going.
-        store.handle_project(&Change { heard_at: T + 300.0, ..stale }, CLAUDE_APP.pid, T + 800.0);
+        store.handle_project(&Change { heard_at: T + 300.0, ..stale.clone() }, CLAUDE_APP.pid, T + 800.0);
         assert!(store.check_sessions(T + 301.0 + REPORT_EXPIRES, |_| false));
         assert!(store.is_empty());
+
+        // One whose end won't be heard of isn't left up for long.
+        store.handle_project(&Change { followed: false, ..stale }, CLAUDE_APP.pid, T);
+        assert!(store.has_running());
+        assert!(store.check_sessions(T + 1.0 + UNFOLLOWED_EXPIRES, |_| false));
     }
 
     #[test]
