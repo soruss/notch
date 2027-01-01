@@ -17,7 +17,9 @@ says why. So the job is the install plus passing on what is left to do.
    `~/Applications/NotchIsland.app`. Hooks are added to
    `~/.claude/settings.json` and `~/.codex/hooks.json`, with a copy of each
    changed file saved in `~/.notch-island/backups`. A launchd job
-   (`local.notchisland`) starts the app when an agent starts working.
+   (`local.notchisland`) starts the app when an agent starts working or the
+   Claude app opens. To show project chats, it reads the session statuses the
+   Claude app saves on this Mac.
 3. **Run `./Scripts/install.sh`** from the repository's folder. It is safe to
    run again. There is nothing to choose and no flag to pass: the script
    looks for Claude Code and Codex, each as a terminal command or as an app,
@@ -45,8 +47,11 @@ To remove it: `./Scripts/uninstall.sh`.
 
 ## If you are changing the code
 
-- The app has no dependencies and runs nothing while there is nothing to
-  show. Keep both true.
+- The app has no dependencies, and runs nothing while there is nothing to
+  show and the Claude app is closed. While that app is open it only waits for
+  its files to change (`src/projects.rs`), without polling. Keep this true.
+- It only ever reads the Claude app's files, and keeps nothing but session
+  ids, statuses and times. Tests use made-up data, never a copy of real data.
 - `cargo test` runs the tests. `./Scripts/install.sh` rebuilds and restarts
   the app, so run it to see a change.
 - `README.md` lists the source files ("Source"), the constants worth changing

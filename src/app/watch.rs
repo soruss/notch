@@ -31,10 +31,12 @@ const TERMINALS: [&str; 19] = [
     "com.exafunction.windsurf",
     "dev.zed.Zed",
     "com.apple.dt.Xcode",
-    "com.anthropic.claudefordesktop",
+    CLAUDE_APP,
     "com.openai.codex",
     "com.t3tools.t3code",
 ];
+/// The Claude app.
+const CLAUDE_APP: &str = "com.anthropic.claudefordesktop";
 const TERMINAL_FAMILIES: [&str; 1] = ["com.jetbrains."];
 
 /// In front while the screen is locked or showing the screen saver.
@@ -119,9 +121,19 @@ pub unsafe fn host_app(pid: i32) -> i32 {
     0
 }
 
+/// The Claude app's process, or 0 if it isn't running.
+pub unsafe fn claude_app() -> i32 {
+    let identifier = nsstring(CLAUDE_APP);
+    let running = msg!(class!("NSRunningApplication"), "runningApplicationsWithBundleIdentifier:", Id = identifier => Id);
+    let first = msg!(running, "firstObject" => Id);
+    if first.is_null() { 0 } else { msg!(first, "processIdentifier" => i32) }
+}
+
 pub struct Handlers {
     /// A different app came to the front.
     pub front_changed: fn(Front),
+    /// An app was opened.
+    pub app_opened: fn(),
     /// The app with this pid quit.
     pub app_quit: fn(i32),
     /// A display was added, removed or rearranged.
@@ -139,8 +151,12 @@ pub unsafe fn observe(handlers: Handlers) {
     // Notifications go to an object's methods, so make a class to hold them.
     let class = objc_allocateClassPair(class!("NSObject"), c"NotchIslandObserver".as_ptr(), 0);
     type Method = unsafe extern "C" fn(Id, Selector, Id);
-    let methods: [(&CStr, Method); 3] =
-        [(c"frontChanged:", front_changed), (c"appQuit:", app_quit), (c"screensChanged:", screens_changed)];
+    let methods: [(&CStr, Method); 4] = [
+        (c"frontChanged:", front_changed),
+        (c"appOpened:", app_opened),
+        (c"appQuit:", app_quit),
+        (c"screensChanged:", screens_changed),
+    ];
     for (name, method) in methods {
         let method = std::mem::transmute::<Method, unsafe extern "C" fn()>(method);
         // "v@:@": returns nothing; takes self, the selector and the notification.
@@ -156,6 +172,7 @@ pub unsafe fn observe(handlers: Handlers) {
             Id = observer, Selector = sel_registerName(selector.as_ptr()), Id = name, Id = std::ptr::null_mut());
     };
     add(centre, c"frontChanged:", NSWorkspaceDidActivateApplicationNotification);
+    add(centre, c"appOpened:", NSWorkspaceDidLaunchApplicationNotification);
     add(centre, c"appQuit:", NSWorkspaceDidTerminateApplicationNotification);
     let centre = msg!(class!("NSNotificationCenter"), "defaultCenter" => Id);
     add(centre, c"screensChanged:", NSApplicationDidChangeScreenParametersNotification);
@@ -175,6 +192,12 @@ unsafe extern "C" fn front_changed(_: Id, _: Selector, notification: Id) {
         let application = subject(notification);
         let pretend = pretend_front();
         (handlers.front_changed)(if application.is_null() || pretend.is_some() { frontmost() } else { front(application) });
+    }
+}
+
+unsafe extern "C" fn app_opened(_: Id, _: Selector, _: Id) {
+    if let Some(handlers) = HANDLERS.get() {
+        (handlers.app_opened)();
     }
 }
 

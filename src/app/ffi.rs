@@ -85,6 +85,7 @@ extern "C" {
     pub static NSFontDescriptorSystemDesignRounded: Id;
     pub static NSWorkspaceDidActivateApplicationNotification: Id;
     pub static NSWorkspaceDidTerminateApplicationNotification: Id;
+    pub static NSWorkspaceDidLaunchApplicationNotification: Id;
     pub static NSWorkspaceApplicationKey: Id;
     pub static NSApplicationDidChangeScreenParametersNotification: Id;
 }
@@ -323,9 +324,13 @@ extern "C" {
 
 extern "C" {
     static _dispatch_source_type_read: DispatchQueue;
+    static _dispatch_source_type_vnode: DispatchQueue;
     fn dispatch_source_create(kind: *const DispatchQueue, handle: usize, mask: usize, queue: *const DispatchQueue) -> *mut c_void;
     fn dispatch_set_context(object: *mut c_void, context: *mut c_void);
     fn dispatch_source_set_event_handler_f(source: *mut c_void, handler: extern "C" fn(*mut c_void));
+    fn dispatch_source_set_cancel_handler_f(source: *mut c_void, handler: extern "C" fn(*mut c_void));
+    fn dispatch_source_cancel(source: *mut c_void);
+    fn dispatch_release(object: *mut c_void);
     fn dispatch_resume(object: *mut c_void);
 }
 
@@ -362,6 +367,55 @@ pub fn when_readable(descriptor: i32, work: impl FnMut() + 'static) {
         dispatch_set_context(source, Box::into_raw(Box::new(work)).cast());
         dispatch_source_set_event_handler_f(source, run_again);
         dispatch_resume(source);
+    }
+}
+
+/// A file or folder being watched, until this is dropped.
+pub struct Watch(*mut c_void);
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        unsafe {
+            dispatch_source_cancel(self.0);
+            dispatch_release(self.0);
+        }
+    }
+}
+
+/// Calls `work` on the main thread whenever the file is written to or the
+/// folder gains or loses an entry. The system does the watching.
+pub fn when_changed(file: &std::fs::File, work: fn()) -> Option<Watch> {
+    struct Context {
+        work: fn(),
+        /// Its own handle, open until the system is done with it.
+        _file: std::fs::File,
+    }
+    extern "C" fn changed(context: *mut c_void) {
+        unsafe {
+            let pool = objc_autoreleasePoolPush();
+            ((*(context as *mut Context)).work)();
+            objc_autoreleasePoolPop(pool);
+        }
+    }
+    extern "C" fn cancelled(context: *mut c_void) {
+        drop(unsafe { Box::from_raw(context as *mut Context) });
+    }
+    const WRITE: usize = 0x2;
+    const EXTEND: usize = 0x4;
+
+    let file = file.try_clone().ok()?;
+    let descriptor = std::os::fd::AsRawFd::as_raw_fd(&file) as usize;
+    unsafe {
+        let source =
+            dispatch_source_create(&raw const _dispatch_source_type_vnode, descriptor, WRITE | EXTEND, &raw const _dispatch_main_q);
+        if source.is_null() {
+            return None;
+        }
+        dispatch_set_context(source, Box::into_raw(Box::new(Context { work, _file: file })).cast());
+        dispatch_source_set_event_handler_f(source, changed);
+        dispatch_source_set_cancel_handler_f(source, cancelled);
+        dispatch_resume(source);
+        Some(Watch(source))
     }
 }
 
