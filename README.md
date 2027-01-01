@@ -202,9 +202,11 @@ it and when; what it says is skipped over and never kept or logged.
 
 It can only be as good as what the Claude app saves:
 
-- **A turn you start by sending a message** is saved as working within about
-  two seconds, and as finished once the reply is posted. The app often saves no
-  more than once a minute, so the checkmark can be up to a minute late.
+- **A turn you start by sending a message** shows within a few seconds if the
+  app hasn't saved in the last minute. It often saves no more than once a
+  minute, so otherwise the logo can be up to a minute late, and a short turn
+  that falls between two saves shows only its checkmark. The checkmark can be
+  up to a minute late too.
 - **A turn the main chat starts by itself**, when a thread reports back to it,
   is only noticed if the Claude app comes to the front while it is going on.
   Its end may not be noticed at all, so the logo goes after a minute and a half
