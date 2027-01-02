@@ -144,7 +144,8 @@ pub struct Event {
     pub prompt_id: Option<String>,
     /// How long the transcript was when the hook for a prompt ran.
     pub transcript_size: Option<u64>,
-    /// Whether background work was still going when the turn ended.
+    /// Whether agents it started were still at work when the turn ended. A
+    /// server or a monitor left running doesn't count.
     pub background: bool,
 }
 

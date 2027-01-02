@@ -167,7 +167,7 @@ Claude Code / Codex  ──hook──▶  notch-hook  ──unix socket──▶
   background, so they never hold the agent up.
 - **`notch-hook`** (`src/hook.rs`) reads the hook's JSON and forwards the event
   name, session id, transcript path, the id Claude Code gave the prompt and
-  whether background work is still going. It never forwards prompts or tool output, and prints nothing.
+  whether agents it started are still at work. It never forwards prompts or tool output, and prints nothing.
 - **launchd** owns the socket (`~/.notch-island/island.sock`). A message
   arriving while the app isn't running starts it.
 - **`NotchIsland.app`** (`src/app`) tracks each session and draws the island in
@@ -223,11 +223,11 @@ A project gets one place in the notch, whatever it has going:
   counted with the project too while one shows, since nothing saved says that it
   isn't part of it. Sessions in a terminal, and ones without Remote Control, get
   a number of their own, and so do two projects.
-- **Background work counts.** If a session on this Mac ends its turn while
-  subagents or other background tasks are still going, its project goes on
-  working until the turn that follows them up has ended, or for 15 minutes
-  without news of them. A server left running in the background therefore holds
-  the mark back that long.
+- **Agents in the background count.** If a session on this Mac ends its turn
+  while subagents, workflows, teammates or cloud sessions it started are still
+  at work, its project goes on working until the turn that follows them up has
+  ended, or for 15 minutes without news of them. Shell commands (a server, say),
+  monitors and MCP tasks left running don't hold the mark back.
 
 It can only be as good as what the Claude app saves:
 
