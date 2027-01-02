@@ -144,6 +144,8 @@ pub struct Event {
     pub prompt_id: Option<String>,
     /// How long the transcript was when the hook for a prompt ran.
     pub transcript_size: Option<u64>,
+    /// Whether background work was still going when the turn ended.
+    pub background: bool,
 }
 
 impl Event {
@@ -162,6 +164,7 @@ impl Event {
                 "agent_id" => event.from_subagent = true,
                 "prompt_id" => event.prompt_id = value.as_string(),
                 "transcript_size" => event.transcript_size = value.as_f64().map(|size| size as u64),
+                "background" => event.background = value.as_bool() == Some(true),
                 _ => {}
             }
         }
@@ -249,6 +252,12 @@ struct Session {
     /// The project it is part of: its main chat, a thread, or a session that
     /// a thread started on this Mac.
     project: Option<String>,
+    /// Whether that is only the likeliest project: claude.ai can follow the
+    /// session, but the Claude app hasn't saved whose it is.
+    guessed: bool,
+    /// Its turn is over but background work it started isn't: until when to
+    /// go by that without news. Claude takes a new turn once the work is done.
+    background_until: Option<f64>,
 }
 
 /// What gets a mark or a number of its own: a session, or a whole project.
@@ -282,12 +291,20 @@ impl Session {
             parked: false,
             good_until: None,
             project: None,
+            guessed: false,
+            background_until: None,
         }
     }
 
     /// Whether its turn is over, leaving only a mark to be seen.
     fn over(&self) -> bool {
         self.status.finished() || self.parked
+    }
+
+    /// Whether it has nothing more to do for its project: its turn is over and
+    /// so is the background work it started.
+    fn at_rest(&self) -> bool {
+        self.over() && self.background_until.is_none()
     }
 
     /// Whether the session is in the app at the front. One whose app isn't
@@ -530,6 +547,7 @@ impl Store {
                     // it has been seen: that is every `claude -p` run, which
                     // exits as soon as it's done.
                     session.closed = session.status.finished();
+                    session.background_until = None;
                     session.closed
                 });
                 // A session that ends mid-turn leaves nothing behind.
@@ -575,6 +593,9 @@ impl Store {
             }
             // Nor does a subagent still winding down reopen a finished turn.
             if session.status.finished() && !can_start {
+                if session.background_until.is_some() {
+                    session.background_until = Some(now + REPORT_EXPIRES);
+                }
                 return;
             }
         }
@@ -589,6 +610,7 @@ impl Store {
         session.last_event = timestamp;
         session.seen = false;
         session.closed = false;
+        session.background_until = None;
         session.note_process(event, now);
 
         if let Some(path) = &event.transcript_path {
@@ -622,8 +644,11 @@ impl Store {
         session.ended = timestamp.min(now);
         session.seen = false;
         session.keep_until = 0.0;
+        session.background_until = event.background.then_some(now + REPORT_EXPIRES);
         session.note_process(event, now);
-        (self.log)(&format!("{key} {}", if status == Status::Done { "finished" } else { "failed" }));
+        let background = if event.background { ", background work still going" } else { "" };
+        (self.log)(&format!("{key} {}{background}", if status == Status::Done { "finished" } else { "failed" }));
+        self.join(key);
     }
 
     /// Notes which sessions on people's computers are part of a project, and
@@ -632,35 +657,73 @@ impl Store {
         self.claude_app = claude_app;
         // Earlier ones stay: a thread only names the latest it started.
         self.links.extend(sessions.iter().map(|session| (bare(session).to_string(), project.to_string())));
-        let apart: Vec<String> =
-            self.sessions.iter().filter(|(_, session)| session.project.is_none()).map(|(key, _)| key.clone()).collect();
-        let joined = apart.iter().filter(|key| self.join(key)).count() > 0;
+        let joined = self.join_all();
         if joined {
             self.settle(now);
         }
         joined
     }
 
+    /// Looks again at every session whose project isn't known for certain.
+    fn join_all(&mut self) -> bool {
+        let unsure = |session: &Session| session.project.is_none() || session.guessed;
+        let keys: Vec<String> =
+            self.sessions.iter().filter(|(_, session)| unsure(session)).map(|(key, _)| key.clone()).collect();
+        keys.iter().filter(|key| self.join(key)).count() > 0
+    }
+
     /// Makes a session on this Mac part of the project it was started for, if
-    /// it was. Claude Code's status file says what claude.ai calls it.
+    /// it was, and returns whether that changed anything. Claude Code's status
+    /// file says what claude.ai calls it.
+    ///
+    /// The Claude app can take a minute to save whose it is. Until then, one
+    /// that runs in that app and can be followed from claude.ai is taken to be
+    /// part of the project that is showing, rather than given a number.
     fn join(&mut self, key: &str) -> bool {
-        let Some(session) = self.sessions.get(key).filter(|session| session.project.is_none()) else { return false };
-        if self.links.is_empty() || session.kind != Kind::Claude {
+        let Some(session) = self.sessions.get(key) else { return false };
+        if session.kind != Kind::Claude || (session.project.is_some() && !session.guessed) {
             return false;
         }
         let id = key.split_once(':').map_or("", |(_, id)| id);
-        let Some(project) = bridge_id(session, id).and_then(|id| self.links.get(bare(&id)).cloned()) else { return false };
-        (self.log)(&format!("{key} is part of a project"));
-        let number = self.parts(&project).map(|part| part.number).chain([session.number]).min();
-        for (other, session) in &mut self.sessions {
-            if other == key {
-                session.project = Some(project.clone());
+        let Some(bridge) = bridge_id(session, id) else { return false };
+        let linked = self.links.get(bare(&bridge)).cloned();
+        let guessed = linked.is_none();
+        let in_claude_app = self.claude_app > 0 && session.host == self.claude_app;
+        let Some(project) = linked.or_else(|| self.likeliest_project().filter(|_| in_claude_app && !session.guessed))
+        else {
+            return false;
+        };
+        let (own, before) = (session.number, session.project.clone());
+        let moved = before.as_ref() != Some(&project);
+        if moved {
+            // Its number is its own to bring along, unless a guess shared one.
+            let theirs = self.parts(&project).map(|part| part.number).min();
+            let number = match (theirs, before) {
+                (Some(theirs), None) => theirs.min(own),
+                (Some(theirs), Some(_)) => theirs,
+                (None, None) => own,
+                (None, Some(_)) => self.free_number(),
+            };
+            for (other, session) in &mut self.sessions {
+                if other == key || session.project.as_ref() == Some(&project) {
+                    session.number = number;
+                }
             }
-            if session.project.as_ref() == Some(&project) {
-                session.number = number.unwrap_or(session.number);
-            }
+            (self.log)(&format!("{key} is {}part of a project", if guessed { "probably " } else { "" }));
         }
-        true
+        let session = self.sessions.get_mut(key).expect("looked up above");
+        session.project = Some(project);
+        session.guessed = guessed;
+        moved
+    }
+
+    /// Of the projects showing, the one at work, or else the latest to be.
+    fn likeliest_project(&self) -> Option<String> {
+        let parts = self.sessions.values().filter(|session| session.project.is_some() && !session.guessed);
+        let latest = parts.max_by(|a, b| {
+            (!a.at_rest()).cmp(&!b.at_rest()).then(a.last_event.total_cmp(&b.last_event))
+        });
+        latest?.project.clone()
     }
 
     fn parts<'a>(&'a self, project: &'a str) -> impl Iterator<Item = &'a Session> {
@@ -706,6 +769,8 @@ impl Store {
             session.seen = false;
             session.keep_until = 0.0;
         }
+        // One started before its project showed may belong to it.
+        self.join_all();
         self.settle(now);
     }
 
@@ -808,7 +873,7 @@ impl Store {
             // What matters is when the last part to finish did.
             let last = self.parts(project).max_by(|a, b| a.ended.total_cmp(&b.ended)).expect("it has this one");
             let until = last.ended + last.handover();
-            if self.parts(project).all(Session::over) && now + 0.01 < until {
+            if self.parts(project).all(Session::at_rest) && now + 0.01 < until {
                 self.between.insert(project.clone(), until);
             }
         }
@@ -840,7 +905,7 @@ impl Store {
         }
         if let Some(project) = &session.project {
             // A project goes as a whole.
-            if self.between.contains_key(project) || !self.parts(project).all(|part| part.over() && part.seen) {
+            if self.between.contains_key(project) || !self.parts(project).all(|part| part.at_rest() && part.seen) {
                 return None;
             }
         }
@@ -893,9 +958,9 @@ impl Store {
     }
 
     fn project_status(&self, project: &str) -> (Status, bool) {
-        let mut going = self.parts(project).filter(|part| !part.over()).peekable();
+        let mut going = self.parts(project).filter(|part| !part.at_rest()).peekable();
         if going.peek().is_some() {
-            let asking = going.any(|part| part.status == Status::Waiting);
+            let asking = going.any(|part| !part.over() && part.status == Status::Waiting);
             return (if asking { Status::Waiting } else { Status::Working }, false);
         }
         let last = self.parts(project).max_by(|a, b| a.ended.total_cmp(&b.ended));
@@ -976,6 +1041,9 @@ impl Store {
         for (key, session) in &mut self.sessions {
             if session.over() {
                 session.closed |= session.pid_confirmed && !alive(session.pid);
+                if session.closed || session.background_until.is_some_and(|until| now > until) {
+                    session.background_until = None;
+                }
                 continue;
             }
             if let Some(good_until) = session.good_until {
@@ -1015,6 +1083,11 @@ impl Store {
         }
         for (key, reason, when) in &ended {
             self.end(key, *when, now, reason);
+        }
+        // Claude Code may note what claude.ai calls a session only after its
+        // first events.
+        if self.claude_app > 0 {
+            self.join_all();
         }
         self.settle(now);
         !ended.is_empty()
@@ -2093,6 +2166,8 @@ mod tests {
         assert_eq!(prompt.prompt_id.as_deref(), Some("35c8393c"));
         assert_eq!(prompt.transcript_size, Some(12_800_000));
 
+        assert!(Event::parse(br#"{"source":"claude","event":"Stop","background":true}"#).unwrap().background);
+        assert!(!Event::parse(br#"{"source":"claude","event":"Stop","background":false}"#).unwrap().background);
         assert_eq!(Event::parse(br#"{"source":"claude","event":"Stop"}"#).unwrap().session, "default");
         assert!(Event::parse(br#"{"source":"other","event":"Stop"}"#).is_none());
         assert!(Event::parse(br#"{"source":"claude"}"#).is_none());
@@ -2363,6 +2438,105 @@ mod tests {
         part(&mut store, "y", "chat", Phase::NeedsReply, T + 7.0);
         store.tick(T + 7.0 + HANDOVER);
         assert_eq!(numbers(&store), [Some(Working), Some(Working), Some(Working), Some(Waiting)]);
+    }
+
+    /// What happened on 2 January 2027: the main chat started a thread that
+    /// ran on this Mac, finished, and left "1 done, 2 working" in the notch.
+    #[test]
+    fn a_session_not_yet_known_to_be_the_projects_gets_no_number() {
+        let sessions = Sessions::new("unlinked");
+        let mac = |name: &str, at: f64| Event {
+            timestamp: Some(at),
+            host: CLAUDE_APP.pid,
+            ..sessions.event(name, "game", 41, Some("session_game"))
+        };
+        let working = "island: claude working, 1 active";
+        let mut store = store();
+        part(&mut store, "x", "main", Phase::Working, T);
+        store.handle(&mac("UserPromptSubmit", T + 18.0), T + 18.0);
+        assert_eq!(store.describe(), working);
+        part(&mut store, "x", "main", Phase::Done, T + 38.0);
+        store.look(CLAUDE_APP, T + 42.0);
+        store.tick(T + 400.0);
+        assert_eq!(store.describe(), working);
+        // A second one, while the first goes on.
+        part(&mut store, "x", "main", Phase::Working, T + 486.0);
+        let second = Event { host: CLAUDE_APP.pid, ..sessions.event("UserPromptSubmit", "notch", 42, Some("session_notch")) };
+        store.handle(&Event { timestamp: Some(T + 507.0), ..second }, T + 507.0);
+        assert_eq!(store.describe(), working);
+        // The link, when it comes, changes nothing.
+        assert!(!store.link("x", &["game".into(), "notch".into()], CLAUDE_APP.pid, T + 547.0));
+        assert_eq!(store.describe(), working);
+    }
+
+    #[test]
+    fn a_session_counted_with_the_wrong_project_moves_to_its_own() {
+        let sessions = Sessions::new("moves");
+        let mut store = store();
+        part(&mut store, "x", "main", Phase::Working, T);
+        let mac = Event { host: CLAUDE_APP.pid, ..sessions.event("UserPromptSubmit", "local", 43, Some("session_mac")) };
+        store.handle(&mac, T + 1.0);
+        assert_eq!(store.describe(), "island: claude working, 1 active");
+        assert!(store.link("y", &["mac".into()], CLAUDE_APP.pid, T + 30.0));
+        assert_eq!(numbers(&store), [Some(Working), Some(Working)]);
+        // Once known, it stays put, and its project's chats join it.
+        part(&mut store, "y", "main", Phase::Working, T + 31.0);
+        part(&mut store, "x", "main", Phase::Working, T + 32.0);
+        assert_eq!(numbers(&store), [Some(Working), Some(Working)]);
+    }
+
+    #[test]
+    fn a_session_is_counted_with_a_project_that_shows_or_is_named_later() {
+        let sessions = Sessions::new("later");
+        let mut store = store();
+        // It started before the project showed.
+        store.handle(&Event { host: CLAUDE_APP.pid, ..sessions.event("UserPromptSubmit", "a", 44, Some("session_a")) }, T);
+        part(&mut store, "x", "main", Phase::Working, T + 1.0);
+        assert_eq!(store.describe(), "island: claude working, 1 active");
+        // Claude Code noted what claude.ai calls it only after it started.
+        let unnamed = Event { host: CLAUDE_APP.pid, ..sessions.event("UserPromptSubmit", "b", 45, None) };
+        store.handle(&unnamed, T + 2.0);
+        assert_eq!(numbers(&store).len(), 2);
+        sessions.event("UserPromptSubmit", "b", 45, Some("session_b"));
+        store.check_sessions(T + 3.0, |_| true);
+        assert_eq!(store.describe(), "island: claude working, 1 active");
+        // One in a terminal keeps its own number, even if claude.ai can follow it.
+        let terminal = Event { host: TERMINAL.pid, ..sessions.event("UserPromptSubmit", "c", 46, Some("session_c")) };
+        store.handle(&terminal, T + 4.0);
+        store.check_sessions(T + 5.0, |_| true);
+        assert_eq!(numbers(&store).len(), 2);
+    }
+
+    #[test]
+    fn a_project_is_not_done_while_background_work_goes_on() {
+        let sessions = Sessions::new("background");
+        let working = "island: claude working, 1 active";
+        let mac = |name: &str, at: f64| Event {
+            timestamp: Some(at),
+            ..sessions.event(name, "local", 47, Some("session_mac"))
+        };
+        let mut store = store();
+        store.link("x", &["mac".into()], CLAUDE_APP.pid, T);
+        store.handle(&mac("UserPromptSubmit", T), T);
+        store.handle(&Event { background: true, ..mac("Stop", T + 10.0) }, T + 10.0);
+        store.tick(T + 10.0 + REPORT_HANDOVER);
+        store.check_sessions(T + 600.0, |_| true);
+        assert_eq!(store.describe(), working);
+        // A subagent at work is news of it.
+        store.handle(&Event { from_subagent: true, ..mac("PostToolUse", T + 800.0) }, T + 800.0);
+        store.check_sessions(T + 10.0 + REPORT_EXPIRES + 1.0, |_| true);
+        assert_eq!(store.describe(), working);
+        // The turn that follows it up ends with nothing left to do.
+        store.handle(&mac("UserPromptSubmit", T + 1000.0), T + 1000.0);
+        store.handle(&mac("Stop", T + 1010.0), T + 1010.0);
+        store.tick(T + 1010.0 + REPORT_HANDOVER);
+        assert_eq!(store.describe(), "island: claude done, 0 active");
+
+        // Without news, or a process, it isn't waited for for ever.
+        store.handle(&mac("UserPromptSubmit", T + 2000.0), T + 2000.0);
+        store.handle(&Event { background: true, ..mac("Stop", T + 2010.0) }, T + 2010.0);
+        store.check_sessions(T + 2011.0 + REPORT_EXPIRES, |_| true);
+        assert_eq!(store.describe(), "island: claude done, 0 active");
     }
 
     #[test]

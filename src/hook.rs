@@ -33,6 +33,9 @@ fn main() {
     for (key, value) in Json::new(&input).members() {
         if key == "hook_event_name" {
             event = value.as_string();
+        } else if key == "background_tasks" {
+            // Only whether there are any.
+            fields += &format!(",\"background\":{}", value.first().is_some());
         } else if FORWARDED.contains(&key.as_str()) {
             if let Some(text) = value.as_string() {
                 fields += &format!(",{}:{}", quote(&key), quote(&text));
