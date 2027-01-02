@@ -85,9 +85,11 @@ pub struct Project {
     pub id: String,
     /// The sessions its threads started on people's own computers, by what
     /// claude.ai calls them. One on this Mac reports through its hooks. A
-    /// thread names the one it is using, but only for a while; after that,
-    /// what gives it away is a message in its name without being in the list below.
-    /// So can a cloud session that has since gone, which does no harm.
+    /// thread names the one it is using, but only for a while. What else gives
+    /// one away is a message in its name, which is only saved for the thread
+    /// that is open in the app, or being tied to a thread as its session,
+    /// without being in the list below. A cloud session that has since gone
+    /// can look the same, which does no harm.
     pub on_computers: Vec<String>,
     /// When somebody last wrote in the main chat.
     pub asked_at: f64,
@@ -435,6 +437,7 @@ fn project(value: &[u8]) -> Result<Option<Project>> {
     let mut project = Project::default();
     let mut chat = Messages::default();
     let mut threads = Messages::default();
+    let mut tied = HashSet::new();
     let (mut tree, mut found, mut read_at) = (false, false, 0.0);
     reader.object(&mut |reader, key| {
         if key != b"tree" {
@@ -444,6 +447,7 @@ fn project(value: &[u8]) -> Result<Option<Project>> {
         reader.object(&mut |reader, key| match key {
             b"chat" => messages(reader, &mut chat),
             b"threads" => reader.items(&mut |reader| messages(reader, &mut threads)),
+            b"threadList" => messages(reader, &mut threads),
             b"sessions" => reader.object(&mut |reader, key| match key {
                 b"readAt" => {
                     read_at = reader.time()?;
@@ -458,6 +462,14 @@ fn project(value: &[u8]) -> Result<Option<Project>> {
                         Ok(())
                     })
                 }
+                // Pairs of a thread and its session.
+                b"bindings" => reader.items(&mut |reader| {
+                    reader.items(&mut |reader| {
+                        let id = reader.text()?.filter(|id| id.starts_with("session_") || id.starts_with("cse_"));
+                        tied.extend(id.map(|id| bare(&id).to_string()));
+                        Ok(())
+                    })
+                }),
                 _ => reader.skip(),
             }),
             _ => reader.skip(),
@@ -472,8 +484,13 @@ fn project(value: &[u8]) -> Result<Option<Project>> {
     }
     project.asked_at = chat.asked_at;
     let listed: HashSet<&str> = project.sessions.iter().map(|session| bare(&session.id)).collect();
-    let others = chat.authors.union(&threads.authors).filter(|id| !listed.contains(id.as_str()));
-    project.on_computers.extend(others.cloned());
+    for ids in [chat.authors, threads.authors, chat.bound, threads.bound, tied] {
+        for id in ids {
+            if !listed.contains(id.as_str()) && !project.on_computers.contains(&id) {
+                project.on_computers.push(id);
+            }
+        }
+    }
     match (found, tree) {
         (true, _) => Ok(Some(project)),
         (false, false) if value.len() < SUMMARY => Ok(None),
@@ -949,6 +966,9 @@ mod tests {
         ]);
         let chat = object(&[("rows", array(&[question, message("cse_a", "1970-01-02T00:00:03Z", false)]))]);
         let thread = object(&[("rows", array(&[message("cse_a", "1970-01-02T00:00:09Z", true), message("cse_pc", "1970-01-02T00:00:09Z", true)]))]);
+        // A thread that isn't open in the app, whose session it started on
+        // somebody's computer itself. Nothing else names that session.
+        let unopened = object(&[("bound_sessions", array(&[object(&[("id", text("cse_bound")), ("status", text("active"))])]))]);
         let time = |ms: f64| [b"N".to_vec(), ms.to_le_bytes().to_vec()].concat();
         let value = object(&[
             ("messages", b"U\x07".to_vec()),
@@ -956,7 +976,12 @@ mod tests {
             ("tree", object(&[
                 ("chat", chat),
                 ("threads", array(&[thread])),
-                ("sessions", object(&[("sessions", array(sessions)), ("readAt", time(86_405_000.0))])),
+                ("threadList", object(&[("rows", array(&[unopened]))])),
+                ("sessions", object(&[
+                    ("sessions", array(sessions)),
+                    ("bindings", array(&[array(&[text("cmsg_2"), text("session_bound")]), array(&[text("cmsg_3"), text("session_tied")])])),
+                    ("readAt", time(86_405_000.0)),
+                ])),
             ])),
         ]);
         [vec![0xff, 0x15, 0xfe], vec![0; 12], vec![0xff, 0x10], value].concat()
@@ -1060,7 +1085,7 @@ mod tests {
         for value in [plain.clone(), snappy(&plain)] {
             let project = project(&value).unwrap().unwrap();
             assert_eq!(project.sessions.len(), 2);
-            assert_eq!(project.on_computers, ["mac", "pc"]);
+            assert_eq!(project.on_computers, ["mac", "pc", "bound", "tied"]);
             assert_eq!(project.asked_at, 86402.0);
             assert_eq!(project.sessions.iter().map(|session| session.in_thread).collect::<Vec<_>>(), [false, true]);
             assert_eq!(project.sessions[0].id, "session_a");

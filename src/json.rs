@@ -29,17 +29,25 @@ impl<'a> Json<'a> {
         self.members().find(|(name, _)| name == key).map(|(_, value)| value)
     }
 
+    /// The elements of an array, in order. Empty for anything else.
+    pub fn items(self) -> impl Iterator<Item = Json<'a>> {
+        let text = if self.0.first() == Some(&b'[') { self.0 } else { &[] };
+        let mut at = 1;
+        std::iter::from_fn(move || {
+            let mut start = skip_space(text, at);
+            if text.get(start) == Some(&b',') {
+                start = skip_space(text, start + 1);
+            }
+            // At the closing bracket there is no value, now or later.
+            let end = skip_value(text, start).filter(|_| text[start] != b']')?;
+            at = end;
+            Some(Json(&text[start..end]))
+        })
+    }
+
     /// The first element of an array.
     pub fn first(self) -> Option<Json<'a>> {
-        if self.0.first() != Some(&b'[') {
-            return None;
-        }
-        let start = skip_space(self.0, 1);
-        if self.0.get(start) == Some(&b']') {
-            return None;
-        }
-        let end = skip_value(self.0, start)?;
-        Some(Json(&self.0[start..end]))
+        self.items().next()
     }
 
     pub fn as_string(self) -> Option<String> {
@@ -255,6 +263,9 @@ mod tests {
         let first = Json::new(text).get("message").unwrap().get("content").unwrap().first().unwrap();
         assert_eq!(string(first, "text").as_deref(), Some("hello"));
         assert!(Json::new(b"[]").first().is_none());
+        let items = |text: &'static str| Json::new(text.as_bytes()).items().map(|item| item.0).collect::<Vec<_>>();
+        assert_eq!(items(r#"[ {"a": "],"} , 2,[3, 4] ]"#), [&br#"{"a": "],"}"#[..], b"2", b"[3, 4]"]);
+        assert!(items("[ ]").is_empty() && items("[").is_empty() && items("7").is_empty());
         assert!(Json::new(br#"{"a": 1}"#).first().is_none());
     }
 

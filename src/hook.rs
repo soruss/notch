@@ -18,6 +18,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const FORWARDED: [&str; 6] =
     ["session_id", "transcript_path", "tool_name", "notification_type", "agent_id", "prompt_id"];
 
+/// The background tasks that are agents at work, by the names Claude Code gives
+/// them: once one is done, Claude takes another turn. A server or a monitor
+/// can go on for good, so those don't count, nor does anything unknown.
+const AGENT_TASKS: [&str; 4] = ["subagent", "workflow", "teammate", "cloud session"];
+/// What a task that is over can be listed as.
+const OVER: [&str; 5] = ["completed", "failed", "killed", "stopped", "cancelled"];
+
 fn main() {
     let started = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |since| since.as_secs_f64());
     let source = std::env::args().nth(1).unwrap_or_else(|| "claude".into());
@@ -33,6 +40,8 @@ fn main() {
     for (key, value) in Json::new(&input).members() {
         if key == "hook_event_name" {
             event = value.as_string();
+        } else if key == "background_tasks" {
+            fields += &format!(",\"background\":{}", agents_at_work(value));
         } else if FORWARDED.contains(&key.as_str()) {
             if let Some(text) = value.as_string() {
                 fields += &format!(",{}:{}", quote(&key), quote(&text));
@@ -91,4 +100,40 @@ fn agent_pid() -> i32 {
         pid = process.parent;
     }
     0
+}
+
+/// Whether any of a turn's `background_tasks` is an agent still at work.
+fn agents_at_work(tasks: Json) -> bool {
+    tasks.items().any(|task| {
+        let is = |key: &str, names: &[&str]| {
+            task.get(key).and_then(Json::as_string).is_some_and(|value| names.contains(&value.as_str()))
+        };
+        is("type", &AGENT_TASKS) && !is("status", &OVER)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_agents_still_at_work_count_as_background_work() {
+        let shell = r#"{"id":"1","type":"shell","status":"running","description":"a server","command":"serve [x]"}"#;
+        let agent = r#"{"id":"2","type":"subagent","status":"running","agent_type":"Explore"}"#;
+        let at_work = |tasks: &[&str]| agents_at_work(Json::new(format!("[{}]", tasks.join(", ")).as_bytes()));
+        assert!(!at_work(&[shell]));
+        assert!(at_work(&[agent]));
+        assert!(at_work(&[shell, agent]));
+        assert!(!at_work(&[]));
+        assert!(!agents_at_work(Json::new(b"null")));
+        for kind in AGENT_TASKS {
+            assert!(at_work(&[&agent.replace("subagent", kind)]), "{kind}");
+        }
+        for kind in ["monitor", "MCP task", "something new"] {
+            assert!(!at_work(&[&agent.replace("subagent", kind)]), "{kind}");
+        }
+        for status in OVER {
+            assert!(!at_work(&[&agent.replace("running", status)]), "{status}");
+        }
+    }
 }
